@@ -49,7 +49,13 @@ Eden Nintendo Switch 에뮬레이터를 로컬에서 자동화하기 위한 Mode
 - 16개 finger ID를 지원하는 터치, long press, swipe 및 down/move/up
 - 렌더러가 직접 저장하는 PNG 스크린샷
 - 별도 update NSP를 세션 NAND에 설치한 후 base 게임 실행
+- 타임아웃 후 프로세스를 유지하고 다시 기다릴 수 있는 실행 상태 머신
+- base/update title ID 정규화, sampled fingerprint 및 LayeredFS 배치 사전검증
+- 정지된 관리 세션에만 허용되는 원자적 patch staging
+- 시간차 프레임의 frozen/periodic loop 판정과 결정적 입력 스크립트
 - 크기 제한, 줄 수 제한 및 문자열 필터를 지원하는 로그 조회
+- 회전·truncate를 감지하는 불투명 증분 로그 cursor와 redacted evidence ZIP
+- Eden/RyuBing 공통 capability contract, runtime 지표 및 호환성 실험 advisor
 - 실행 파일, 프로필, 키, NAND, 허용 경로, 저장 공간 및 protocol을 검사하는 진단 도구
 - 프로필 복사 전 저장 공간 검사와 실패한 세션 생성의 제한적 롤백
 - MCP가 시작한 Eden만 종료하고 사용자가 별도로 실행한 Eden은 건드리지 않는 프로세스 소유권
@@ -133,19 +139,30 @@ EDEN_CONFIG_FILE = "D:\\private-config\\eden-mcp.toml"
 | 도구 | 설명 |
 |---|---|
 | `eden_start_game` | Base 게임을 실행하고 선택적으로 별도 update를 먼저 적용합니다. |
+| `eden_wait_for_state` | 타임아웃된 기존 프로세스에서 control/game-ready 대기를 계속합니다. |
+| `eden_validate_launch` | base/update/title ID/fingerprint/patch layout을 읽기 전용으로 검사합니다. |
 | `eden_stop` | 이 MCP가 시작한 기본 Eden 프로세스를 종료합니다. |
 | `eden_create_session` | 포터블 프로필과 실행 파일을 복제한 독립 세션을 만듭니다. |
 | `eden_list_sessions` | 기본/관리 세션의 상태, PID 및 프로필 경로를 조회합니다. |
 | `eden_check_environment` | 실행 파일, 프로필, 저장 공간 및 endpoint 호환성을 검사합니다. |
 | `eden_stop_session` | 관리 세션을 종료하고 선택적으로 복제 프로필을 제거합니다. |
+| `eden_stage_patch` | 정지된 관리 세션의 격리된 `user/load`에 patch를 원자적으로 복사합니다. |
 | `eden_status` | backend, 프로세스, 게임, 화면, readiness 및 capability를 반환합니다. |
+| `eden_get_capabilities` | 공통 capability contract 1.0을 세션별로 반환합니다. |
 | `eden_get_screen_size` | 터치와 스크린샷에 사용할 현재 좌표 공간을 반환합니다. |
 | `eden_press_key` | 호스트 키보드의 down/up/tap 입력을 보냅니다. |
 | `eden_press_button` | 플레이어 0-9에 Switch 버튼을 직접 보냅니다. |
+| `eden_run_input_script` | chord, wait, touch, visual checkpoint를 검증 후 순서대로 실행합니다. |
 | `eden_touch_screen` | tap, long press, swipe 또는 down/move/up 터치를 보냅니다. |
 | `eden_take_screenshot` | 현재 렌더 화면을 PNG로 반환하고 선택적으로 파일에 저장합니다. |
-| `eden_get_logs` | `eden_log.txt`의 제한된 tail을 읽고 문자열로 필터링합니다. |
+| `eden_capture_sequence` | 2-12개 프레임을 비교해 frozen/periodic/moving을 판정합니다. |
+| `eden_get_logs` | 제한된 로그와 구조화 entry 및 다음 호출용 opaque cursor를 반환합니다. |
 | `eden_diagnose_game_issue` | 상태·상세 로그·반복 패턴을 묶어 플레이 실패 원인 후보를 보고합니다. |
+| `eden_export_diagnostics` | 경로를 가린 report/log/선택적 screenshot evidence ZIP을 만듭니다. |
+| `eden_get_runtime_metrics` | status와 로그에서 FPS/frame-time/shader/video 신호를 요약합니다. |
+| `eden_advise_compatibility` | 설정을 바꾸지 않고 가역적인 호환성 실험을 제안합니다. |
+| `eden_list_artifacts` | MCP가 생성한 진단 번들의 크기와 시각을 조회합니다. |
+| `eden_cleanup_artifacts` | 기본 dry-run으로 진단 번들에만 보존 정책을 적용합니다. |
 
 ### 지원 입력
 
@@ -165,12 +182,67 @@ EDEN_CONFIG_FILE = "D:\\private-config\\eden-mcp.toml"
 ### 단일 게임
 
 1. `eden_check_environment(probe_control=true)`
-2. `eden_start_game(base_path=...)`
-3. `eden_status`에서 `ready=true` 확인
-4. `eden_take_screenshot`
-5. 입력/터치 도구 사용
-6. 문제가 있으면 `eden_diagnose_game_issue(focus="all")`로 상태와 로그를 함께 수집
-7. `eden_stop`
+2. `eden_validate_launch(base_path=...)`
+3. `eden_start_game(base_path=..., wait_until="game_ready")`
+4. `launch.target_reached=true`를 확인합니다. 타임아웃이면 같은 `launch_id`로
+   `eden_wait_for_state`를 호출합니다.
+5. `eden_take_screenshot` 또는 `eden_capture_sequence`
+6. 입력/터치 또는 `eden_run_input_script`
+7. 문제가 있으면 `eden_export_diagnostics(focus="all")`
+8. `eden_stop`
+
+### 느린 시작과 재시도
+
+`eden_start_game`의 기본 `wait_until`은 `game_ready`입니다. 반환되는 `launch`에는
+`launch_id`, 현재 `phase`, 목표, 단계별 UTC 시각, `timed_out`, `last_error`,
+`retryable`이 들어갑니다.
+
+```text
+eden_start_game(
+  base_path="E:/NSW/_titles/_waitng/Example [0100000000000000].nsp",
+  wait_until="game_ready",
+  timeout_s=20,
+  keep_running_on_timeout=true
+)
+```
+
+20초 안에 shader compilation이 끝나지 않아도 프로세스는 종료되지 않습니다. 새 프로세스를
+시작하지 말고 응답의 ID로 이어서 기다립니다.
+
+```text
+eden_wait_for_state(
+  target="game_ready",
+  timeout_s=120,
+  launch_id="<start 응답의 launch_id>"
+)
+```
+
+단계는 `process_started` → `control_ready` → update가 있으면 `load_requested` →
+`game_ready` 순서입니다. update load 요청은 재시도 중 중복 전송되지 않습니다. 기존처럼
+타임아웃 즉시 중단해야 하는 호출만 `keep_running_on_timeout=false`를 사용하십시오.
+
+### 실행 전 content 및 patch 검사
+
+`eden_validate_launch`는 파일 전체를 해시하지 않고 앞/뒤 각 64 KiB와 크기로 sampled SHA-256을
+만듭니다. 파일명에서 16자리 title ID와 `[v숫자]`를 찾고, 일반적인 update ID
+`base + 0x800`을 base application ID로 정규화합니다. 따라서 정상적인
+`0100071022110000` base와 `0100071022110800` update는 같은 application으로 판정됩니다.
+
+```text
+eden_validate_launch(
+  base_path="E:/Games/Game [0100071022110000][v0].nsp",
+  update_path="E:/Games/Game [0100071022110800][v131072].nsp",
+  application_id="0100071022110000",
+  patch_path="E:/Patches/Game-Korean",
+  expect_patch=true
+)
+```
+
+지원하지 않는 확장자, 빈 파일, 같은 파일을 base/update로 중복 지정한 경우, 정규화된
+application ID가 다른 경우는 `overall="error"`이며 실제 launch도 차단됩니다. 파일명에
+metadata가 없는 경우와 흔한 `romfs`/`exefs`/`cheats` marker가 없는 경우는 warning입니다.
+암호화 content 내부 metadata를 복호화하지 않으므로 최종 판정은 Eden loader 로그와 함께
+확인해야 합니다.
 
 ### Base + update
 
@@ -184,6 +256,30 @@ eden_start_game(
 별도 update는 커스텀 endpoint가 반드시 필요합니다. 현재 구현은 Eden의 기존 Install NSP
 동작을 사용하므로 선택한 프로필 NAND에 update가 지속적으로 설치됩니다. 원본 base/update
 파일은 수정하지 않습니다. 일회성 테스트에는 독립 관리 세션을 권장합니다.
+
+외부 update의 session-local 사용은 관리 세션에서 실행하면 됩니다. 복제된 NAND에만
+설치되며 `eden_stop_session(remove_profile=true)` 전까지 증거가 보존됩니다. DLC를 임의로
+mount하는 control API는 아직 없으므로 capability contract에서 지원되는 것으로 광고하지
+않습니다.
+
+### 격리 patch staging
+
+기본 프로필에는 patch를 자동 복사하지 않습니다. 먼저 관리 세션을 만들고 정지 상태에서
+unpacked patch를 staging합니다.
+
+```text
+eden_stage_patch(
+  session_id="qa-ko",
+  application_id="0100071022110000",
+  patch_path="E:/Patches/Game-Korean",
+  label="korean-v1"
+)
+```
+
+대상은 `sessions/qa-ko/user/load/0100071022110000/korean-v1`입니다. 임시 폴더에 복사를
+끝낸 뒤 rename하며, 실패하면 그 시도가 만든 임시/대상만 롤백합니다. default 세션, 실행 중인
+세션, source와 session 경로가 겹치는 경우, link/junction 탈출, key/NAND/firmware/save형
+루트는 거부됩니다. 기존 patch를 덮어쓰지 않으므로 비교할 버전마다 새 label을 사용하십시오.
 
 ### 병렬 독립 세션
 
@@ -227,6 +323,72 @@ eden_diagnose_game_issue(
 프로필을 삭제하기 전에 호출하는 것이 좋습니다. 상태 조회나 control endpoint의 `flush_logs`가
 실패해도 읽을 수 있는 로그와 실행 문맥은 그대로 반환하고, 실패한 부분만 `errors`에 기록합니다.
 
+### 화면 loop 증거
+
+로그 반복만으로 화면 반복을 확정하지 않습니다. `eden_capture_sequence(count=4,
+interval_ms=1000)`는 각 PNG의 SHA-256과 64×64 grayscale perceptual hash, 이전 프레임 대비
+정규화 차이를 반환합니다.
+
+- `frozen`: 모든 인접 차이가 threshold 이하
+- `periodic`: 2 이상 주기로 같은 프레임 패턴이 반복
+- `moving`: 위 두 조건에 해당하지 않음
+
+기본 threshold는 `0.01`이며 결과는 원인 판정이 아니라 시각 증거입니다. 이미지 합계가 24
+MiB를 넘으면 metadata만 반환합니다. `include_images=false`로 처음부터 image block을 생략할
+수 있습니다.
+
+### 결정적 입력 스크립트
+
+최대 100 step, 선언된 wait/hold/timeout 합계 5분까지 허용합니다. 모든 step을 먼저 검증한 후
+실행하며, 실패하거나 기본 `release_at_end=true`이면 explicit `down` 입력을 역순으로
+해제합니다.
+
+```text
+eden_run_input_script(steps=[
+  {"op":"button_chord","buttons":["L","R"],"hold_ms":120},
+  {"op":"button","button":"A","action":"tap","hold_ms":80},
+  {"op":"wait_visual_change","timeout_ms":10000,"poll_ms":500,"threshold":0.01},
+  {"op":"touch","x":640,"y":620,"action":"tap",
+   "source_width":1280,"source_height":720}
+])
+```
+
+지원 op는 `wait`, `button`, `button_chord`, `key`, `touch`,
+`wait_visual_change`입니다. 각 step의 성공/실패와 소요 시간이 반환됩니다. analog는
+`eden-control` protocol 2에 없어 사전검증 단계에서 명확히 거부합니다.
+
+### 증분 로그와 evidence ZIP
+
+`eden_get_logs` 응답의 `next_cursor`를 다음 호출의 `cursor`로 전달하면 새 로그만 받습니다.
+cursor는 file identity와 byte offset을 감춘 문자열이며 log rotation 또는 truncate를 감지하면
+`cursor_reset=true`와 이유를 반환합니다. `minimum_level`과 `contains`를 함께 사용할 수
+있습니다.
+
+`eden_export_diagnostics`는 `.eden-mcp/diagnostics` 아래에 directory와 ZIP을 만들며 다음
+생성 파일만 허용합니다.
+
+- 경로와 secret assignment를 가린 `report.json`
+- report의 제한된 entry로 만든 `logs.ndjson`
+- 명시적으로 `include_screenshot=true`일 때만 `screenshot.png`
+- 크기, SHA-256, 제외 항목을 기록한 `manifest.json`
+
+key, firmware, NAND, game/update/DLC, patch, save, config, 환경변수와 endpoint token은 탐색하거나
+복사하지 않습니다. screenshot 자체에 민감한 화면이 있을 수 있으므로 기본값은 false입니다.
+`eden_cleanup_artifacts`는 이 naming convention의 생성물만 대상으로 하며 기본값이
+`dry_run=true`입니다.
+
+### 공통 capability와 운영 관측
+
+`eden_get_capabilities`와 `emulator://eden/capabilities` resource는
+`emulator-mcp-capabilities` 1.0 계약을 반환합니다. 각 기능은 `available`, `conditional`,
+`unavailable` 중 하나이며 같은 구조를 RyuBing MCP에서도 사용합니다. 클라이언트는 이 응답을
+보고 analog, multi-touch, update 같은 backend 조건을 호출 전에 분기할 수 있습니다.
+
+`eden_get_runtime_metrics`는 control status의 frame counter가 있을 때 관측 FPS를 계산하고,
+최근 로그에서 FPS/frame-time sample, shader event와 video failure를 요약합니다. 없는 값은
+추정하지 않고 null 또는 빈 sample로 남깁니다. `eden_advise_compatibility`는 이 증거와 진단
+hint로 가역적인 비교 실험을 제안할 뿐 설정을 자동 변경하지 않습니다.
+
 ### 네 가지 focus
 
 | `focus` | 주로 찾는 신호 | 해석 및 추가 확인 |
@@ -264,8 +426,9 @@ hint와 함께 최신 스크린샷/OCR, 게임 내 언어, 폰트 범위, 중복
 
 기본 제한은 tail 2,000줄/2MB이며 `tail_lines`는 1-10,000, `max_bytes`는
 1,024-20,000,000, `context_lines`는 0-10, `max_events`는 1-500 범위입니다. 원문에는
-로컬 경로, 하드웨어/드라이버 정보가 포함될 수 있습니다. MCP는 외부로 업로드하지 않지만,
-보고서를 제3자에게 공유할 때는 `logs.text`, `logs.entries`, 경로를 검토하십시오.
+로컬 경로, 하드웨어/드라이버 정보가 포함될 수 있습니다. MCP는 외부로 업로드하지 않습니다.
+원본 JSON을 직접 공유할 때는 `logs.text`, `logs.entries`, 경로를 검토하고, 기본 경로
+redaction과 allowlist ZIP이 필요한 경우 `eden_export_diagnostics`를 사용하십시오.
 
 분류명과 상위 응답 구조는 [RyuBing MCP](https://github.com/Leuconoe/ryubing-mcp)의
 `ryubing_get_diagnostics`와 맞췄습니다. 두 서버를 함께 쓰는 QA 도구는 같은 네 focus를 사용할 수
@@ -368,6 +531,9 @@ control.return_code = 0
 - 세션 생성 실패 시 그 시도가 새로 만든 세션 폴더만 롤백합니다.
 - 세션 root와 profile template이 서로를 포함하면 재귀 복사를 막기 위해 거부합니다.
 - 세션 삭제는 canonical path가 설정된 session root 바로 아래인지 다시 확인합니다.
+- patch staging은 정지된 관리 세션에만 새 고유 destination을 만들며 기존 patch를 덮어쓰지
+  않습니다.
+- artifact cleanup은 `.eden-mcp/diagnostics` 바로 아래의 생성 규칙 일치 항목만 삭제합니다.
 
 자동화 종료는 응답과 로그를 flush한 뒤 성공 코드로 프로세스를 종료합니다. 반복 자동화에서
 Eden의 일반 Qt teardown이 간헐적으로 hang 또는 access violation을 일으킨 사례를 피하기 위한
@@ -378,7 +544,10 @@ endpoint 전용 동작이며, 일반 Eden 실행에는 적용되지 않습니다
 - 커스텀 endpoint는 아직 upstream Eden에 포함되지 않은 downstream 기능입니다.
 - 공식 Eden 폴백은 Windows에서만 지원하며 창 focus와 occlusion의 영향을 받습니다.
 - update는 session-only 등록이 아니라 선택한 프로필 NAND에 설치됩니다.
-- 동시 버튼 chord, analog stick, cursor 기반 증분 로그는 후속 기능입니다.
+- analog stick과 임의 DLC mount는 현재 control protocol에 없습니다.
+- 버튼 chord는 순서가 보장된 down/up 묶음이지만 emulator 내부의 단일 atomic packet은
+  아닙니다.
+- filename title ID 검사는 복호화된 NCA metadata의 대체물이 아닙니다.
 - JPEG/resize screenshot은 지원하지 않으며 현재 native PNG를 사용합니다.
 - 포터블 번들의 MCP 실행에는 Python 3.11+와 `uv`가 필요합니다.
 
@@ -413,11 +582,13 @@ endpoint는 Qt frontend에만 추가되어 있으며 ordinary launch에서는 �
 
 ## 검증 상태
 
-v0.4.0은 다음 조건으로 검증됐습니다.
+현재 `develop` 구현은 다음 조건으로 검증됩니다. v0.4.0 안정 릴리즈에는 이 절의 신규 도구가
+아직 모두 포함되지 않았습니다.
 
-- Python 테스트 42개 통과
+- Python 테스트 81개 통과
 - Ruff 검사 통과
-- MCP 도구 13개 schema 노출 확인
+- MCP 도구 25개 및 capability resource schema 노출 확인
+- 실제 대기 게임의 base `0100071022110000`/update `0100071022110800` 정규화 검증
 - authenticated `eden-control` protocol 2 확인
 - 진단 프로세스 종료 코드 0 확인
 - 서로 다른 두 게임의 독립 병렬 세션 실행 확인
