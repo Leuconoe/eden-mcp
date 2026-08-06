@@ -5,7 +5,7 @@ from eden_mcp.server import mcp
 
 def test_diagnostic_tool_contract_is_registered() -> None:
     tools = asyncio.run(mcp.list_tools())
-    assert len(tools) == 15
+    assert len(tools) == 16
     diagnostic = next(tool for tool in tools if tool.name == "eden_diagnose_game_issue")
 
     assert diagnostic.parameters["properties"]["focus"]["enum"] == [

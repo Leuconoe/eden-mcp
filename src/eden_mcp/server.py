@@ -50,6 +50,8 @@ def start_game(
     wait_until: Literal["process_started", "control_ready", "game_ready"] = "game_ready",
     timeout_s: float | None = None,
     keep_running_on_timeout: bool = True,
+    application_id: str | None = None,
+    expect_patch: bool = False,
     session_id: str | None = None,
 ) -> dict[str, object]:
     selected = _controller(session_id)
@@ -63,6 +65,8 @@ def start_game(
         wait_until=wait_until,
         timeout_s=timeout_s,
         keep_running_on_timeout=keep_running_on_timeout,
+        application_id=application_id,
+        expect_patch=expect_patch,
     )
 
 
@@ -85,6 +89,33 @@ def wait_for_state(
         target,
         timeout_s=timeout_s,
         launch_id=launch_id,
+    )
+
+
+@mcp.tool(
+    name="eden_validate_launch",
+    description=(
+        "Perform a bounded read-only preflight for base/update paths, sampled fingerprints, "
+        "normalized title-ID compatibility, version hints, and optional LayeredFS patch layout."
+    ),
+    annotations=ToolAnnotations(
+        title="Validate Eden Launch", readOnlyHint=True, idempotentHint=True
+    ),
+)
+def validate_launch(
+    base_path: str,
+    update_path: str | None = None,
+    application_id: str | None = None,
+    patch_path: str | None = None,
+    expect_patch: bool = False,
+    session_id: str | None = None,
+) -> dict[str, object]:
+    return _controller(session_id).validate_launch(
+        base_path,
+        update_path=update_path,
+        application_id=application_id,
+        patch_path=patch_path,
+        expect_patch=expect_patch,
     )
 
 

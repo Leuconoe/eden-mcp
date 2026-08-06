@@ -17,6 +17,7 @@ from PIL import Image
 
 from .buttons import normalize_button
 from .config import EdenConfig
+from .content import inspect_launch
 from .control import ControlClient, control_process_environment, reserve_loopback_port
 from .desktop import IS_WINDOWS, WindowsDesktopAdapter
 from .errors import (
@@ -42,6 +43,7 @@ class EdenController:
         self._pending_control: ControlClient | None = None
         self._launch: LaunchState | None = None
         self._load_request_attempted = False
+        self._last_preflight: dict[str, Any] | None = None
         self._base_path: Path | None = None
         self._update_path: Path | None = None
         self._last_screen_size: tuple[int, int] | None = None
@@ -67,6 +69,8 @@ class EdenController:
         wait_until: str = "game_ready",
         timeout_s: float | None = None,
         keep_running_on_timeout: bool = True,
+        application_id: str | None = None,
+        expect_patch: bool = False,
     ) -> dict[str, Any]:
         with self._lock:
             self._validate_launch_target(wait_until)
@@ -76,6 +80,20 @@ class EdenController:
             self.config = config
             base = self._game_file(base_path, "base game")
             update = self._game_file(update_path, "update") if update_path else None
+            self._last_preflight = inspect_launch(
+                base,
+                update,
+                application_id=application_id,
+                expect_patch=expect_patch,
+                load_root=executable.parent / "user" / "load",
+            )
+            if self._last_preflight["overall"] == "error":
+                errors = "; ".join(
+                    f"{item['name']}: {item['detail']}"
+                    for item in self._last_preflight["checks"]
+                    if item["status"] == "error"
+                )
+                raise ValueError(f"Launch preflight failed: {errors}")
 
             if self.is_running:
                 self.stop()
@@ -263,6 +281,8 @@ class EdenController:
             }
             if self._launch is not None:
                 result["launch"] = self._launch.as_dict()
+            if self._last_preflight is not None:
+                result["preflight"] = self._last_preflight
             if not running:
                 if self._process is not None:
                     result["return_code"] = self._process.returncode
@@ -288,6 +308,28 @@ class EdenController:
                         "status", timeout_s=min(1.0, self.config.request_timeout_s)
                     )
             return result
+
+    def validate_launch(
+        self,
+        base_path: str | os.PathLike[str],
+        *,
+        update_path: str | os.PathLike[str] | None = None,
+        application_id: str | None = None,
+        patch_path: str | os.PathLike[str] | None = None,
+        expect_patch: bool = False,
+    ) -> dict[str, Any]:
+        with self._lock:
+            base = self._game_file(base_path, "base game")
+            update = self._game_file(update_path, "update") if update_path else None
+            patch = Path(patch_path) if patch_path else None
+            return inspect_launch(
+                base,
+                update,
+                application_id=application_id,
+                patch_path=patch,
+                expect_patch=expect_patch,
+                load_root=self._configured_load_root(),
+            )
 
     def press_key(
         self,
@@ -704,6 +746,14 @@ class EdenController:
                 f"{label.capitalize()} path is outside EDEN_ALLOWED_GAME_DIRS: {allowed}"
             )
         return path
+
+    def _configured_load_root(self) -> Path | None:
+        if self.config.executable is not None:
+            executable = self.config.executable.expanduser().resolve(strict=False)
+            return executable.parent / "user" / "load"
+        if self.config.profile_template is not None:
+            return self.config.profile_template.expanduser().resolve(strict=False) / "load"
+        return None
 
     @staticmethod
     def _output_path(value: str | os.PathLike[str]) -> Path:
