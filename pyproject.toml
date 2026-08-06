@@ -6,7 +6,7 @@ build-backend = "hatchling.build"
 name = "eden-mcp"
 version = "0.4.0"
 description = "Model Context Protocol server for automating the Eden Nintendo Switch emulator"
-readme = "docs/eden-mcp.md"
+readme = "README.md"
 requires-python = ">=3.11"
 license = { text = "MIT" }
 authors = [{ name = "Leuconoe" }]
