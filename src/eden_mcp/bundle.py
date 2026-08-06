@@ -4,6 +4,7 @@ import hashlib
 import json
 import re
 import secrets
+import shutil
 import zipfile
 from datetime import UTC, datetime
 from pathlib import Path
@@ -22,6 +23,7 @@ _SECRET_ASSIGNMENT = re.compile(
     r"(?i)\b(token|password|authorization|secret|api[_-]?key)\b(\s*[=:]\s*)([^\s,;]+)"
 )
 _WINDOWS_PATH = re.compile(r"(?i)\b[A-Z]:[\\/][^\r\n\t\"']+")
+_ARTIFACT_NAME = re.compile(r"^\d{8}T\d{6}-[0-9a-f]{8}$")
 
 
 def write_evidence_bundle(
@@ -128,6 +130,81 @@ def sanitize_evidence(value: Any, *, redact_paths: bool = True) -> Any:
     return scrub(value)
 
 
+def list_evidence_artifacts(root: Path) -> list[dict[str, Any]]:
+    resolved = root.expanduser().resolve(strict=False)
+    if not resolved.is_dir():
+        return []
+    artifacts: list[dict[str, Any]] = []
+    for entry in resolved.iterdir():
+        stem = entry.stem if entry.is_file() and entry.suffix.casefold() == ".zip" else entry.name
+        if not _ARTIFACT_NAME.fullmatch(stem):
+            continue
+        if not (entry.is_dir() or (entry.is_file() and entry.suffix.casefold() == ".zip")):
+            continue
+        info = entry.stat()
+        artifacts.append(
+            {
+                "name": entry.name,
+                "path": str(entry),
+                "kind": "directory" if entry.is_dir() else "archive",
+                "bytes": _directory_bytes(entry) if entry.is_dir() else info.st_size,
+                "modified_at": datetime.fromtimestamp(info.st_mtime, UTC).isoformat(),
+                "_mtime": info.st_mtime,
+            }
+        )
+    artifacts.sort(key=lambda item: float(item["_mtime"]), reverse=True)
+    for item in artifacts:
+        item.pop("_mtime", None)
+    return artifacts
+
+
+def cleanup_evidence_artifacts(
+    root: Path,
+    *,
+    older_than_days: int = 30,
+    keep_latest: int = 5,
+    dry_run: bool = True,
+) -> dict[str, Any]:
+    if older_than_days < 0 or older_than_days > 3_650:
+        raise ValueError("older_than_days must be between 0 and 3650")
+    if keep_latest < 0 or keep_latest > 1_000:
+        raise ValueError("keep_latest must be between 0 and 1000")
+    resolved = root.expanduser().resolve(strict=False)
+    artifacts = list_evidence_artifacts(resolved)
+    groups: dict[str, list[dict[str, Any]]] = {}
+    for item in artifacts:
+        stem = Path(str(item["name"])).stem
+        groups.setdefault(stem, []).append(item)
+    ordered = sorted(groups, reverse=True)
+    cutoff = datetime.now(UTC).timestamp() - older_than_days * 86_400
+    selected: list[dict[str, Any]] = []
+    for stem in ordered[keep_latest:]:
+        entries = groups[stem]
+        if all(Path(str(item["path"])).stat().st_mtime <= cutoff for item in entries):
+            selected.extend(entries)
+    removed: list[str] = []
+    if not dry_run:
+        root_exact = resolved.resolve(strict=True)
+        for item in selected:
+            target = Path(str(item["path"])).resolve(strict=True)
+            if target.parent != root_exact:
+                raise ValueError(f"Artifact escaped the diagnostics root: {target}")
+            if target.is_dir():
+                shutil.rmtree(target)
+            else:
+                target.unlink()
+            removed.append(str(target))
+    return {
+        "root": str(resolved),
+        "dry_run": dry_run,
+        "older_than_days": older_than_days,
+        "keep_latest": keep_latest,
+        "selected": [item["path"] for item in selected],
+        "removed": removed,
+        "reclaimable_bytes": sum(int(item["bytes"]) for item in selected),
+    }
+
+
 def _redacted_path(value: str) -> str:
     normalized = value.rstrip("\\/")
     name = re.split(r"[\\/]", normalized)[-1]
@@ -144,3 +221,7 @@ def _sha256(path: Path) -> str:
         for chunk in iter(lambda: handle.read(1024 * 1024), b""):
             digest.update(chunk)
     return digest.hexdigest()
+
+
+def _directory_bytes(path: Path) -> int:
+    return sum(item.stat().st_size for item in path.rglob("*") if item.is_file())

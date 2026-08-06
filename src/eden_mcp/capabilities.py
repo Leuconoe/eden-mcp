@@ -51,7 +51,9 @@ def eden_capabilities(
                 "evidenceBundle": "available",
                 "patchInspection": "available",
                 "managedPatchStaging": "available",
-                "metrics": "unavailable",
+                "metrics": "available",
+                "compatibilityAdvisor": "available",
+                "artifactRetention": "available",
             },
             "sessions": {
                 "managed": "available",
@@ -70,6 +72,8 @@ def eden_capabilities(
             "diagnostics": "eden_diagnose_game_issue",
             "evidenceBundle": "eden_export_diagnostics",
             "stagePatch": "eden_stage_patch",
+            "runtimeMetrics": "eden_get_runtime_metrics",
+            "compatibilityAdvisor": "eden_advise_compatibility",
         },
         "limitations": [
             {

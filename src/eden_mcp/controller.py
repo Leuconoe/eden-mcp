@@ -15,7 +15,11 @@ from typing import Any
 
 from PIL import Image
 
-from .bundle import write_evidence_bundle
+from .bundle import (
+    cleanup_evidence_artifacts,
+    list_evidence_artifacts,
+    write_evidence_bundle,
+)
 from .buttons import normalize_button
 from .capabilities import eden_capabilities
 from .config import EdenConfig
@@ -32,6 +36,7 @@ from .errors import (
 from .keys import normalize_key
 from .launch import LAUNCH_TARGETS, TERMINAL_PHASES, LaunchState
 from .logs import build_game_diagnostic, read_log_page, resolve_log_path
+from .runtime import build_compatibility_advice, extract_runtime_metrics
 from .visual import analyze_frame_sequence, frame_difference, frame_metadata
 
 
@@ -978,14 +983,8 @@ class EdenController:
                 except Exception as exc:
                     screenshot_error = f"{type(exc).__name__}: {exc}"
                     report.setdefault("errors", {})["screenshot"] = screenshot_error
-            root = (
-                self.config.executable.expanduser().resolve(strict=False).parent
-                if self.config.executable is not None
-                else self.config.portable_root
-                or Path.cwd().resolve(strict=False)
-            )
             result = write_evidence_bundle(
-                root / ".eden-mcp" / "diagnostics",
+                self._diagnostics_root(),
                 report,
                 screenshot=screenshot,
                 redact_paths=redact_paths,
@@ -994,6 +993,94 @@ class EdenController:
             if screenshot_error:
                 result["screenshot_error"] = screenshot_error
             return result
+
+    def runtime_metrics(self, *, sample_ms: int = 1_000) -> dict[str, Any]:
+        with self._lock:
+            if sample_ms < 0 or sample_ms > 10_000:
+                raise ValueError("sample_ms must be between 0 and 10000")
+            before: dict[str, Any] | None = None
+            after: dict[str, Any] | None = None
+            status_error: str | None = None
+            started = time.monotonic()
+            if self.is_running and self._control is not None:
+                try:
+                    before = self._control.request("status")
+                    if sample_ms:
+                        time.sleep(sample_ms / 1_000)
+                    after = self._control.request("status")
+                except (OSError, TimeoutError, EdenControlProtocolError) as exc:
+                    status_error = f"{type(exc).__name__}: {exc}"
+            elapsed = time.monotonic() - started
+            frame_before = self._frame_counter(before)
+            frame_after = self._frame_counter(after)
+            observed_fps = (
+                (frame_after - frame_before) / elapsed
+                if frame_before is not None
+                and frame_after is not None
+                and frame_after >= frame_before
+                and elapsed > 0
+                else None
+            )
+            log_metrics: dict[str, Any] = {}
+            log_error: str | None = None
+            try:
+                logs = self.get_logs(tail_lines=2_000, max_bytes=2_000_000)
+                log_metrics = extract_runtime_metrics(str(logs.get("text", "")))
+            except (OSError, ValueError, FileNotFoundError, EdenControlProtocolError) as exc:
+                log_error = f"{type(exc).__name__}: {exc}"
+            return {
+                "sample_ms": sample_ms,
+                "elapsed_ms": round(elapsed * 1_000, 3),
+                "running": self.is_running,
+                "pid": self._process.pid if self.is_running and self._process else None,
+                "backend": (
+                    "eden-control"
+                    if self._control is not None
+                    else "windows-desktop"
+                    if self._desktop is not None
+                    else None
+                ),
+                "frame_counter_before": frame_before,
+                "frame_counter_after": frame_after,
+                "observed_fps": observed_fps,
+                "status_before": before,
+                "status_after": after,
+                "logs": log_metrics,
+                "errors": {
+                    key: value
+                    for key, value in {"status": status_error, "logs": log_error}.items()
+                    if value
+                },
+            }
+
+    def compatibility_advice(self, *, focus: str = "all") -> dict[str, Any]:
+        with self._lock:
+            report = self.diagnose_game_issue(focus=focus)
+            metrics = self.runtime_metrics(sample_ms=0)
+            return build_compatibility_advice(report, metrics)
+
+    def list_artifacts(self) -> dict[str, Any]:
+        root = self._diagnostics_root()
+        artifacts = list_evidence_artifacts(root)
+        return {
+            "root": str(root),
+            "artifacts": artifacts,
+            "total_bytes": sum(int(item["bytes"]) for item in artifacts),
+        }
+
+    def cleanup_artifacts(
+        self,
+        *,
+        older_than_days: int = 30,
+        keep_latest: int = 5,
+        dry_run: bool = True,
+    ) -> dict[str, Any]:
+        return cleanup_evidence_artifacts(
+            self._diagnostics_root(),
+            older_than_days=older_than_days,
+            keep_latest=keep_latest,
+            dry_run=dry_run,
+        )
 
     def _wait_for_control(self, client: ControlClient, *, timeout_s: float) -> ControlClient | None:
         deadline = time.monotonic() + timeout_s
@@ -1153,6 +1240,25 @@ class EdenController:
             "base_file": True,
             "update_file": False,
         }
+
+    @staticmethod
+    def _frame_counter(status: dict[str, Any] | None) -> int | None:
+        if not status:
+            return None
+        for key in ("frame_number", "frameNumber", "frames", "frame"):
+            value = status.get(key)
+            if isinstance(value, int) and not isinstance(value, bool):
+                return value
+        return None
+
+    def _diagnostics_root(self) -> Path:
+        root = (
+            self.config.executable.expanduser().resolve(strict=False).parent
+            if self.config.executable is not None
+            else self.config.portable_root
+            or Path.cwd().resolve(strict=False)
+        )
+        return root / ".eden-mcp" / "diagnostics"
 
     @staticmethod
     def _existing_file(value: str | os.PathLike[str], label: str) -> Path:
