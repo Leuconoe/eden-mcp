@@ -84,3 +84,48 @@ def test_session_creation_translates_disk_inspection_error(
     with pytest.raises(EdenMcpError, match="Could not inspect free space"):
         manager.create("nodisk")
     assert not (tmp_path / "sessions" / "nodisk").exists()
+
+
+def test_stage_patch_copies_only_to_managed_session(tmp_path: Path) -> None:
+    manager = EdenSessionManager(_config(tmp_path))
+    manager.create("patch-qa")
+    source = tmp_path / "patch-source" / "romfs"
+    source.mkdir(parents=True)
+    (source / "script.bin").write_bytes(b"translated")
+
+    result = manager.stage_patch(
+        "patch-qa",
+        "0100071022110000",
+        source.parent,
+        label="korean-v1",
+    )
+
+    destination = Path(result["destination"])
+    assert destination == (
+        tmp_path
+        / "sessions"
+        / "patch-qa"
+        / "user"
+        / "load"
+        / "0100071022110000"
+        / "korean-v1"
+    ).resolve()
+    assert (destination / "romfs" / "script.bin").read_bytes() == b"translated"
+    assert manager.list()[1]["staged_patch_count"] == 1
+    manager.stop("patch-qa", remove_profile=True)
+
+
+def test_stage_patch_rejects_default_and_sensitive_files(tmp_path: Path) -> None:
+    manager = EdenSessionManager(_config(tmp_path))
+    manager.create("safe")
+    source = tmp_path / "unsafe-patch"
+    source.mkdir()
+    (source / "prod.keys").write_text("secret", encoding="utf-8")
+
+    with pytest.raises(EdenMcpError, match="isolated managed"):
+        manager.stage_patch("default", "0100071022110000", source)
+    with pytest.raises(EdenMcpError, match="sensitive"):
+        manager.stage_patch("safe", "0100071022110000", source)
+
+    assert not (tmp_path / "sessions" / "safe" / "user" / "load").exists()
+    manager.stop("safe", remove_profile=True)

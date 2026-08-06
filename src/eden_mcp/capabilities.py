@@ -50,6 +50,7 @@ def eden_capabilities(
                 "gameIssueHeuristics": "available",
                 "evidenceBundle": "available",
                 "patchInspection": "available",
+                "managedPatchStaging": "available",
                 "metrics": "unavailable",
             },
             "sessions": {
@@ -68,6 +69,7 @@ def eden_capabilities(
             "logs": "eden_get_logs",
             "diagnostics": "eden_diagnose_game_issue",
             "evidenceBundle": "eden_export_diagnostics",
+            "stagePatch": "eden_stage_patch",
         },
         "limitations": [
             {

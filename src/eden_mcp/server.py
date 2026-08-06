@@ -176,6 +176,29 @@ def stop_session(session_id: str, remove_profile: bool = False) -> dict[str, obj
 
 
 @mcp.tool(
+    name="eden_stage_patch",
+    description=(
+        "Atomically copy an unpacked RomFS/ExeFS/cheat patch into a stopped managed session's "
+        "isolated user/load directory. The default profile cannot be targeted; links and key, "
+        "firmware, NAND, or save-like roots are rejected."
+    ),
+    annotations=ToolAnnotations(title="Stage Eden Session Patch", destructiveHint=True),
+)
+def stage_patch(
+    session_id: str,
+    application_id: str,
+    patch_path: str,
+    label: str | None = None,
+) -> dict[str, object]:
+    return session_manager.stage_patch(
+        session_id,
+        application_id,
+        patch_path,
+        label=label,
+    )
+
+
+@mcp.tool(
     name="eden_status",
     description="Get the managed Eden process, backend, screen, game paths, and capabilities.",
     annotations=ToolAnnotations(title="Eden Status", readOnlyHint=True),
