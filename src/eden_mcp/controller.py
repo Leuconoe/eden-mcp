@@ -27,6 +27,7 @@ from .errors import (
     EdenWindowError,
 )
 from .keys import normalize_key
+from .launch import LAUNCH_TARGETS, TERMINAL_PHASES, LaunchState
 from .logs import build_game_diagnostic, read_log_tail, resolve_log_path
 
 
@@ -38,6 +39,9 @@ class EdenController:
         self._process: subprocess.Popen[bytes] | None = None
         self._desktop: WindowsDesktopAdapter | None = None
         self._control: ControlClient | None = None
+        self._pending_control: ControlClient | None = None
+        self._launch: LaunchState | None = None
+        self._load_request_attempted = False
         self._base_path: Path | None = None
         self._update_path: Path | None = None
         self._last_screen_size: tuple[int, int] | None = None
@@ -60,9 +64,14 @@ class EdenController:
         update_path: str | os.PathLike[str] | None = None,
         eden_path: str | os.PathLike[str] | None = None,
         fullscreen: bool = False,
+        wait_until: str = "game_ready",
+        timeout_s: float | None = None,
+        keep_running_on_timeout: bool = True,
     ) -> dict[str, Any]:
         with self._lock:
+            self._validate_launch_target(wait_until)
             config = self.config.with_executable(eden_path)
+            wait_timeout = self._launch_timeout(config, wait_until, timeout_s)
             executable = config.resolve_executable()
             self.config = config
             base = self._game_file(base_path, "base game")
@@ -77,6 +86,10 @@ class EdenController:
             self._last_pid = None
             self._last_return_code = None
             self._last_start_error = None
+            self._launch = LaunchState(
+                launch_id=secrets.token_hex(8),
+                target=wait_until,
+            )
 
             port = reserve_loopback_port()
             token = secrets.token_urlsafe(32)
@@ -102,60 +115,54 @@ class EdenController:
                 self._last_start_error = f"{type(exc).__name__}: {exc}"
                 raise EdenMcpError(f"Failed to start Eden at {executable}: {exc}") from exc
             self._last_pid = self._process.pid
+            self._launch.transition("process_started")
             self._base_path = base
             self._update_path = update
             self._control = None
+            self._pending_control = control
+            self._load_request_attempted = False
             self._desktop = None
             self._last_screen_size = None
 
             try:
-                self._control = self._wait_for_control(
-                    control,
-                    timeout_s=(
-                        config.startup_timeout_s if update is not None else config.control_timeout_s
-                    ),
-                )
-                if self._control is None and config.require_control:
-                    raise EdenControlRequiredError(
-                        "The configured Eden binary does not expose eden-control. "
-                        "EDEN_REQUIRE_CONTROL is enabled; install the matching standalone MCP "
-                        "build or disable this guard to use the reduced Windows fallback."
-                    )
-                if update is not None:
-                    if self._control is None:
-                        raise EdenControlRequiredError(
-                            "A separate update file requires an Eden build with the eden-control "
-                            "endpoint. The current upstream build has no non-interactive update "
-                            "installation API."
-                        )
-                    self._control.request(
-                        "load_game",
-                        {"base_path": str(base), "update_path": str(update)},
-                        timeout_s=config.update_timeout_s,
-                    )
-
-                if self._control is not None:
-                    self._wait_for_game_ready(timeout_s=config.startup_timeout_s)
-
-                if IS_WINDOWS:
-                    desktop = WindowsDesktopAdapter(self._process.pid)
-                    try:
-                        desktop.wait_for_window(config.startup_timeout_s)
-                    except EdenWindowError:
-                        if self._control is None:
-                            raise
-                    else:
-                        self._desktop = desktop
-                elif self._control is None:
-                    raise EdenWindowError(
-                        "No Eden control endpoint was detected and the desktop fallback is "
-                        "currently Windows-only."
-                    )
+                self._wait_for_launch(wait_until, timeout_s=wait_timeout)
             except Exception as exc:
                 self._last_start_error = f"{type(exc).__name__}: {exc}"
+                if self._launch is not None and self._launch.phase not in TERMINAL_PHASES:
+                    self._launch.fail(self._last_start_error)
                 self.stop()
                 raise
 
+            assert self._launch is not None
+            if not self._launch.target_reached() and not keep_running_on_timeout:
+                message = self._launch.last_error or f"Eden did not reach {wait_until}"
+                self._last_start_error = message
+                self.stop()
+                if wait_until == "control_ready":
+                    raise EdenControlRequiredError(message)
+                raise EdenControlProtocolError(message)
+
+            return self.status()
+
+    def wait_for_state(
+        self,
+        target: str = "game_ready",
+        *,
+        timeout_s: float = 120.0,
+        launch_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Continue a timed-out launch without starting a second emulator process."""
+        with self._lock:
+            self._validate_launch_target(target)
+            if timeout_s < 0 or timeout_s > 3_600:
+                raise ValueError("timeout_s must be between 0 and 3600")
+            if self._launch is None:
+                raise EdenNotRunningError("No Eden launch is available to wait for")
+            if launch_id is not None and launch_id != self._launch.launch_id:
+                raise ValueError(
+                    f"launch_id does not match the active launch ({self._launch.launch_id})"
+                )
+            self._wait_for_launch(target, timeout_s=timeout_s)
             return self.status()
 
     def stop(self) -> dict[str, Any]:
@@ -193,9 +200,13 @@ class EdenController:
             self._process = None
             self._desktop = None
             self._control = None
+            self._pending_control = None
+            self._load_request_attempted = False
             self._base_path = None
             self._update_path = None
             self._last_screen_size = None
+            if self._launch is not None and self._launch.phase not in {"exited", "failed"}:
+                self._launch.transition("stopped")
             return {"stopped": True, "pid": pid, "return_code": return_code}
 
     def diagnostic_status(self) -> dict[str, Any]:
@@ -250,6 +261,8 @@ class EdenController:
                 "update_path": str(self._update_path) if self._update_path else None,
                 "capabilities": self._capabilities(),
             }
+            if self._launch is not None:
+                result["launch"] = self._launch.as_dict()
             if not running:
                 if self._process is not None:
                     result["return_code"] = self._process.returncode
@@ -257,8 +270,9 @@ class EdenController:
 
             try:
                 width, height = self.screen_size()
-            except EdenMcpError:
-                pass
+            except (EdenMcpError, OSError, TimeoutError) as exc:
+                if not isinstance(exc, EdenMcpError):
+                    result["_collection_error"] = f"{type(exc).__name__}: {exc}"
             else:
                 result["screen"] = {"width": width, "height": height}
             if self._desktop is not None:
@@ -524,6 +538,99 @@ class EdenController:
                 return client
             time.sleep(0.1)
         return None
+
+    def _wait_for_launch(self, target: str, *, timeout_s: float) -> None:
+        assert self._launch is not None
+        self._launch.begin_wait(target)
+        deadline = time.monotonic() + timeout_s
+        while True:
+            if self._launch.target_reached() or self._launch.phase in TERMINAL_PHASES:
+                return
+            self._advance_launch()
+            if self._launch.target_reached() or self._launch.phase in TERMINAL_PHASES:
+                return
+            if time.monotonic() >= deadline:
+                self._launch.timeout(timeout_s)
+                return
+            time.sleep(min(0.1, max(0.0, deadline - time.monotonic())))
+
+    def _advance_launch(self) -> None:
+        assert self._launch is not None
+        process = self._process
+        if process is None or process.poll() is not None:
+            return_code = process.returncode if process is not None else self._last_return_code
+            self._last_return_code = return_code
+            self._launch.fail(
+                f"Eden exited before reaching {self._launch.target} "
+                f"(return_code={return_code})",
+                phase="exited",
+            )
+            return
+
+        if (
+            self._control is None
+            and self._pending_control is not None
+            and self._pending_control.ping()
+        ):
+            self._control = self._pending_control
+            self._pending_control = None
+            self._launch.transition("control_ready")
+
+        if self._control is None:
+            self._try_attach_desktop()
+            return
+
+        if self._update_path is not None and not self._load_request_attempted:
+            self._load_request_attempted = True
+            self._control.request(
+                "load_game",
+                {
+                    "base_path": str(self._base_path),
+                    "update_path": str(self._update_path),
+                },
+                timeout_s=self.config.update_timeout_s,
+            )
+            self._launch.transition("load_requested")
+
+        try:
+            game_status = self._control.request(
+                "status", timeout_s=min(1.0, self.config.request_timeout_s)
+            )
+        except (OSError, TimeoutError, EdenControlProtocolError):
+            return
+        if game_status.get("ready") is True:
+            self._launch.transition("game_ready")
+            self._try_attach_desktop()
+
+    def _try_attach_desktop(self) -> None:
+        if self._desktop is not None or not IS_WINDOWS or self._process is None:
+            return
+        desktop = WindowsDesktopAdapter(self._process.pid)
+        try:
+            desktop.window_info()
+        except EdenWindowError:
+            return
+        self._desktop = desktop
+        if self._control is None and not self.config.require_control:
+            self._launch.transition("desktop_ready")  # type: ignore[union-attr]
+
+    @staticmethod
+    def _validate_launch_target(target: str) -> None:
+        if target not in LAUNCH_TARGETS:
+            allowed = ", ".join(sorted(LAUNCH_TARGETS))
+            raise ValueError(f"wait_until/target must be one of: {allowed}")
+
+    @staticmethod
+    def _launch_timeout(config: EdenConfig, target: str, timeout_s: float | None) -> float:
+        if timeout_s is not None:
+            if timeout_s < 0 or timeout_s > 3_600:
+                raise ValueError("timeout_s must be between 0 and 3600")
+            return timeout_s
+        if target == "process_started":
+            return 0.0
+        if target == "control_ready":
+            return config.control_timeout_s
+        return config.startup_timeout_s
 
     def _wait_for_game_ready(self, *, timeout_s: float) -> dict[str, Any]:
         if self._control is None:

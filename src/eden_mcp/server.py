@@ -47,6 +47,9 @@ def start_game(
     update_path: str | None = None,
     eden_path: str | None = None,
     fullscreen: bool = False,
+    wait_until: Literal["process_started", "control_ready", "game_ready"] = "game_ready",
+    timeout_s: float | None = None,
+    keep_running_on_timeout: bool = True,
     session_id: str | None = None,
 ) -> dict[str, object]:
     selected = _controller(session_id)
@@ -57,6 +60,31 @@ def start_game(
         update_path=update_path,
         eden_path=eden_path,
         fullscreen=fullscreen,
+        wait_until=wait_until,
+        timeout_s=timeout_s,
+        keep_running_on_timeout=keep_running_on_timeout,
+    )
+
+
+@mcp.tool(
+    name="eden_wait_for_state",
+    description=(
+        "Continue waiting for a previously started Eden process to expose control or produce "
+        "its first frame. Use this after a retryable eden_start_game timeout; no second process "
+        "is started and a separate update load request is never duplicated."
+    ),
+    annotations=ToolAnnotations(title="Wait for Eden Launch State", readOnlyHint=True),
+)
+def wait_for_state(
+    target: Literal["process_started", "control_ready", "game_ready"] = "game_ready",
+    timeout_s: float = 120.0,
+    launch_id: str | None = None,
+    session_id: str | None = None,
+) -> dict[str, object]:
+    return _controller(session_id).wait_for_state(
+        target,
+        timeout_s=timeout_s,
+        launch_id=launch_id,
     )
 
 
