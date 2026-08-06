@@ -17,6 +17,7 @@ from PIL import Image
 
 from .bundle import write_evidence_bundle
 from .buttons import normalize_button
+from .capabilities import eden_capabilities
 from .config import EdenConfig
 from .content import inspect_launch
 from .control import ControlClient, control_process_environment, reserve_loopback_port
@@ -310,6 +311,22 @@ class EdenController:
                         "status", timeout_s=min(1.0, self.config.request_timeout_s)
                     )
             return result
+
+    def capability_manifest(self, *, session_id: str = "default") -> dict[str, Any]:
+        with self._lock:
+            backend = (
+                "eden-control"
+                if self._control is not None
+                else "windows-desktop"
+                if self._desktop is not None
+                else None
+            )
+            return eden_capabilities(
+                backend=backend,
+                running=self.is_running,
+                require_control=self.config.require_control,
+                session_id=session_id,
+            )
 
     def validate_launch(
         self,

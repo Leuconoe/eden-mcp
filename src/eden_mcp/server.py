@@ -185,6 +185,32 @@ def status(session_id: str | None = None) -> dict[str, object]:
 
 
 @mcp.tool(
+    name="eden_get_capabilities",
+    description=(
+        "Return emulator-mcp-capabilities contract 1.0 for the selected session, including "
+        "available, conditional, and unavailable launch/input/capture/diagnostic operations."
+    ),
+    annotations=ToolAnnotations(
+        title="Get Eden Capabilities", readOnlyHint=True, idempotentHint=True
+    ),
+)
+def get_capabilities(session_id: str | None = None) -> dict[str, object]:
+    identifier = session_id or "default"
+    return _controller(session_id).capability_manifest(session_id=identifier)
+
+
+@mcp.resource(
+    "emulator://eden/capabilities",
+    name="eden-capabilities",
+    title="Eden capability contract",
+    description="Default-session emulator-mcp-capabilities contract 1.0",
+    mime_type="application/json",
+)
+def capability_resource() -> str:
+    return json.dumps(controller.capability_manifest(), ensure_ascii=False, indent=2)
+
+
+@mcp.tool(
     name="eden_get_screen_size",
     description=(
         "Get the current Eden render coordinate space in pixels. Use these dimensions for touch "
