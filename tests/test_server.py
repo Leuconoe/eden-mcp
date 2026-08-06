@@ -5,7 +5,7 @@ from eden_mcp.server import mcp
 
 def test_diagnostic_tool_contract_is_registered() -> None:
     tools = asyncio.run(mcp.list_tools())
-    assert len(tools) == 14
+    assert len(tools) == 25
     diagnostic = next(tool for tool in tools if tool.name == "eden_diagnose_game_issue")
 
     assert diagnostic.parameters["properties"]["focus"]["enum"] == [
@@ -17,3 +17,9 @@ def test_diagnostic_tool_contract_is_registered() -> None:
     ]
     assert diagnostic.annotations.readOnlyHint is True
     assert diagnostic.annotations.idempotentHint is True
+
+    capabilities = next(tool for tool in tools if tool.name == "eden_get_capabilities")
+    assert capabilities.annotations.readOnlyHint is True
+
+    resources = asyncio.run(mcp.list_resources())
+    assert [str(resource.uri) for resource in resources] == ["emulator://eden/capabilities"]

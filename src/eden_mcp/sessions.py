@@ -1,19 +1,25 @@
 from __future__ import annotations
 
 import atexit
+import json
 import os
 import re
 import shutil
 import threading
 import uuid
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 from .config import EdenConfig
+from .content import inspect_patch_path, normalize_application_id
 from .controller import EdenController
 from .errors import ConfigurationError, EdenMcpError
 
 SESSION_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
+PATCH_LABEL = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+SENSITIVE_PATCH_NAMES = frozenset({"prod.keys", "title.keys", "console.keys"})
+SENSITIVE_PATCH_ROOTS = frozenset({"keys", "nand", "firmware", "saves"})
 
 
 class EdenSessionManager:
@@ -112,6 +118,122 @@ class EdenSessionManager:
                 ],
             ]
 
+    def stage_patch(
+        self,
+        session_id: str,
+        application_id: str,
+        patch_path: str | os.PathLike[str],
+        *,
+        label: str | None = None,
+    ) -> dict[str, Any]:
+        """Atomically copy a patch into one stopped, MCP-managed portable profile."""
+        if session_id == "default":
+            raise EdenMcpError("Patch staging is restricted to isolated managed sessions")
+        with self._lock:
+            controller = self.controller_for(session_id)
+            if controller.is_running:
+                raise EdenMcpError("Stop the managed session before staging a patch")
+            if not re.fullmatch(r"[0-9A-Fa-f]{16}", application_id):
+                raise ValueError("application_id must be exactly 16 hexadecimal digits")
+            normalized_id = normalize_application_id(application_id)
+            if label is not None and not PATCH_LABEL.fullmatch(label):
+                raise ValueError(
+                    "label must be 1-64 letters, digits, dots, underscores, or hyphens"
+                )
+
+            source = Path(patch_path).expanduser().resolve(strict=True)
+            if not source.is_dir():
+                raise ValueError(f"Patch path must be a directory: {source}")
+            roots = self.config.allowed_game_dirs
+            if roots and not any(source == root or root in source.parents for root in roots):
+                raise PermissionError("Patch path is outside EDEN_ALLOWED_GAME_DIRS")
+
+            session_dir = self._profiles[session_id].resolve(strict=True)
+            if (
+                source == session_dir
+                or session_dir in source.parents
+                or source in session_dir.parents
+            ):
+                raise EdenMcpError("Patch source and managed session directories cannot overlap")
+            self._validate_patch_tree(source)
+            checks: list[dict[str, str]] = []
+            inspection = inspect_patch_path(source, normalized_id, checks, True)
+            errors = [item for item in checks if item["status"] == "error"]
+            if errors:
+                raise EdenMcpError(
+                    "Patch preflight failed: "
+                    + "; ".join(f"{item['name']}: {item['detail']}" for item in errors)
+                )
+
+            source_bytes = self._directory_size(source)
+            reserve_bytes = self.config.session_min_free_mb * 1024 * 1024
+            free_bytes = shutil.disk_usage(session_dir).free
+            if free_bytes < source_bytes + reserve_bytes:
+                raise EdenMcpError(
+                    f"Insufficient space to stage patch: need {source_bytes + reserve_bytes} "
+                    f"bytes including reserve, have {free_bytes}"
+                )
+
+            identifier = label or (
+                f"mcp-{datetime.now(UTC).strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:6]}"
+            )
+            title_root = (session_dir / "user" / "load" / normalized_id).resolve(strict=False)
+            destination = (title_root / identifier).resolve(strict=False)
+            if destination.parent != title_root:
+                raise ConfigurationError("Patch destination escaped the managed title directory")
+            if destination.exists():
+                raise EdenMcpError(f"A staged patch with this label already exists: {identifier}")
+
+            title_root.mkdir(parents=True, exist_ok=True)
+            temporary = title_root / f".staging-{uuid.uuid4().hex}"
+            manifest_dir = session_dir / ".eden-mcp" / "content-sets"
+            manifest_path = manifest_dir / f"{identifier}.json"
+            try:
+                shutil.copytree(source, temporary)
+                temporary.rename(destination)
+                manifest_dir.mkdir(parents=True, exist_ok=True)
+                manifest_path.write_text(
+                    json.dumps(
+                        {
+                            "manifest_version": 1,
+                            "session_id": session_id,
+                            "application_id": normalized_id,
+                            "label": identifier,
+                            "source": str(source),
+                            "destination": str(destination),
+                            "bytes": source_bytes,
+                            "files": inspection["files"],
+                            "recognized_components": inspection.get(
+                                "recognized_components", []
+                            ),
+                            "created_at": datetime.now(UTC).isoformat(),
+                        },
+                        ensure_ascii=False,
+                        indent=2,
+                    )
+                    + "\n",
+                    encoding="utf-8",
+                )
+            except Exception:
+                if temporary.exists() and temporary.parent == title_root:
+                    shutil.rmtree(temporary)
+                if destination.exists() and destination.parent == title_root:
+                    shutil.rmtree(destination)
+                manifest_path.unlink(missing_ok=True)
+                raise
+
+            return {
+                "session_id": session_id,
+                "application_id": normalized_id,
+                "label": identifier,
+                "destination": str(destination),
+                "manifest_path": str(manifest_path),
+                "files": inspection["files"],
+                "bytes": source_bytes,
+                "recognized_components": inspection.get("recognized_components", []),
+                "warnings": [item for item in checks if item["status"] == "warning"],
+            }
+
     def stop(self, session_id: str, *, remove_profile: bool = False) -> dict[str, Any]:
         if session_id == "default":
             raise EdenMcpError("Use eden_stop for the default session")
@@ -141,6 +263,7 @@ class EdenSessionManager:
 
     def _session_info(self, identifier: str, controller: EdenController) -> dict[str, Any]:
         session_dir = self._profiles.get(identifier)
+        manifest_dir = session_dir / ".eden-mcp" / "content-sets" if session_dir else None
         return {
             "session_id": identifier,
             "kind": "default" if identifier == "default" else "managed",
@@ -152,6 +275,11 @@ class EdenSessionManager:
             ),
             "session_dir": str(session_dir) if session_dir else None,
             "profile_dir": str(session_dir / "user") if session_dir else None,
+            "staged_patch_count": (
+                sum(1 for _ in manifest_dir.glob("*.json"))
+                if manifest_dir is not None and manifest_dir.is_dir()
+                else 0
+            ),
         }
 
     @staticmethod
@@ -191,6 +319,18 @@ class EdenSessionManager:
         if resolved.parent != root:
             raise ConfigurationError("Refusing to remove a directory outside EDEN_SESSION_ROOT")
         shutil.rmtree(resolved)
+
+    @staticmethod
+    def _validate_patch_tree(source: Path) -> None:
+        for item in source.rglob("*"):
+            relative = item.relative_to(source)
+            if item.is_symlink() or source not in item.resolve(strict=True).parents:
+                raise EdenMcpError(f"Patch staging does not accept links: {relative}")
+            lowered = [part.casefold() for part in relative.parts]
+            if item.name.casefold() in SENSITIVE_PATCH_NAMES or (
+                lowered and lowered[0] in SENSITIVE_PATCH_ROOTS
+            ):
+                raise EdenMcpError(f"Patch staging rejected sensitive path: {relative}")
 
     @staticmethod
     def _directory_size(path: Path) -> int:

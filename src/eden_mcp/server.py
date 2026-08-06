@@ -47,6 +47,11 @@ def start_game(
     update_path: str | None = None,
     eden_path: str | None = None,
     fullscreen: bool = False,
+    wait_until: Literal["process_started", "control_ready", "game_ready"] = "game_ready",
+    timeout_s: float | None = None,
+    keep_running_on_timeout: bool = True,
+    application_id: str | None = None,
+    expect_patch: bool = False,
     session_id: str | None = None,
 ) -> dict[str, object]:
     selected = _controller(session_id)
@@ -57,6 +62,60 @@ def start_game(
         update_path=update_path,
         eden_path=eden_path,
         fullscreen=fullscreen,
+        wait_until=wait_until,
+        timeout_s=timeout_s,
+        keep_running_on_timeout=keep_running_on_timeout,
+        application_id=application_id,
+        expect_patch=expect_patch,
+    )
+
+
+@mcp.tool(
+    name="eden_wait_for_state",
+    description=(
+        "Continue waiting for a previously started Eden process to expose control or produce "
+        "its first frame. Use this after a retryable eden_start_game timeout; no second process "
+        "is started and a separate update load request is never duplicated."
+    ),
+    annotations=ToolAnnotations(title="Wait for Eden Launch State", readOnlyHint=True),
+)
+def wait_for_state(
+    target: Literal["process_started", "control_ready", "game_ready"] = "game_ready",
+    timeout_s: float = 120.0,
+    launch_id: str | None = None,
+    session_id: str | None = None,
+) -> dict[str, object]:
+    return _controller(session_id).wait_for_state(
+        target,
+        timeout_s=timeout_s,
+        launch_id=launch_id,
+    )
+
+
+@mcp.tool(
+    name="eden_validate_launch",
+    description=(
+        "Perform a bounded read-only preflight for base/update paths, sampled fingerprints, "
+        "normalized title-ID compatibility, version hints, and optional LayeredFS patch layout."
+    ),
+    annotations=ToolAnnotations(
+        title="Validate Eden Launch", readOnlyHint=True, idempotentHint=True
+    ),
+)
+def validate_launch(
+    base_path: str,
+    update_path: str | None = None,
+    application_id: str | None = None,
+    patch_path: str | None = None,
+    expect_patch: bool = False,
+    session_id: str | None = None,
+) -> dict[str, object]:
+    return _controller(session_id).validate_launch(
+        base_path,
+        update_path=update_path,
+        application_id=application_id,
+        patch_path=patch_path,
+        expect_patch=expect_patch,
     )
 
 
@@ -117,12 +176,61 @@ def stop_session(session_id: str, remove_profile: bool = False) -> dict[str, obj
 
 
 @mcp.tool(
+    name="eden_stage_patch",
+    description=(
+        "Atomically copy an unpacked RomFS/ExeFS/cheat patch into a stopped managed session's "
+        "isolated user/load directory. The default profile cannot be targeted; links and key, "
+        "firmware, NAND, or save-like roots are rejected."
+    ),
+    annotations=ToolAnnotations(title="Stage Eden Session Patch", destructiveHint=True),
+)
+def stage_patch(
+    session_id: str,
+    application_id: str,
+    patch_path: str,
+    label: str | None = None,
+) -> dict[str, object]:
+    return session_manager.stage_patch(
+        session_id,
+        application_id,
+        patch_path,
+        label=label,
+    )
+
+
+@mcp.tool(
     name="eden_status",
     description="Get the managed Eden process, backend, screen, game paths, and capabilities.",
     annotations=ToolAnnotations(title="Eden Status", readOnlyHint=True),
 )
 def status(session_id: str | None = None) -> dict[str, object]:
     return _controller(session_id).status()
+
+
+@mcp.tool(
+    name="eden_get_capabilities",
+    description=(
+        "Return emulator-mcp-capabilities contract 1.0 for the selected session, including "
+        "available, conditional, and unavailable launch/input/capture/diagnostic operations."
+    ),
+    annotations=ToolAnnotations(
+        title="Get Eden Capabilities", readOnlyHint=True, idempotentHint=True
+    ),
+)
+def get_capabilities(session_id: str | None = None) -> dict[str, object]:
+    identifier = session_id or "default"
+    return _controller(session_id).capability_manifest(session_id=identifier)
+
+
+@mcp.resource(
+    "emulator://eden/capabilities",
+    name="eden-capabilities",
+    title="Eden capability contract",
+    description="Default-session emulator-mcp-capabilities contract 1.0",
+    mime_type="application/json",
+)
+def capability_resource() -> str:
+    return json.dumps(controller.capability_manifest(), ensure_ascii=False, indent=2)
 
 
 @mcp.tool(
@@ -187,6 +295,26 @@ def press_button(
 
 
 @mcp.tool(
+    name="eden_run_input_script",
+    description=(
+        "Run a validated sequence of waits, key/button actions, Switch button chords, touches, "
+        "and visual-change checkpoints. Held inputs are released after failures and by default at "
+        "normal completion. Analog steps are rejected until the control protocol supports them."
+    ),
+    annotations=ToolAnnotations(title="Run Eden Input Script", destructiveHint=True),
+)
+def run_input_script(
+    steps: list[dict[str, object]],
+    release_at_end: bool = True,
+    session_id: str | None = None,
+) -> dict[str, object]:
+    return _controller(session_id).run_input_script(
+        steps,
+        release_at_end=release_at_end,
+    )
+
+
+@mcp.tool(
     name="eden_touch_screen",
     description=(
         "Touch Eden at screenshot pixel coordinates. Supports tap, long_press, swipe, down, move, "
@@ -244,6 +372,36 @@ def take_screenshot(save_to: str | None = None, session_id: str | None = None):
 
 
 @mcp.tool(
+    name="eden_capture_sequence",
+    description=(
+        "Capture 2-12 native frames over time and report perceptual differences, sampled frame "
+        "hashes, and frozen/periodic/moving classification for visual loop evidence."
+    ),
+    annotations=ToolAnnotations(title="Capture Eden Frame Sequence", readOnlyHint=True),
+)
+def capture_sequence(
+    count: int = 4,
+    interval_ms: int = 1_000,
+    threshold: float = 0.01,
+    include_images: bool = True,
+    session_id: str | None = None,
+):
+    metadata, frames = _controller(session_id).capture_sequence(
+        count=count,
+        interval_ms=interval_ms,
+        threshold=threshold,
+    )
+    total_bytes = sum(len(frame) for frame in frames)
+    images_included = include_images and total_bytes <= 24 * 1024 * 1024
+    metadata["images_included"] = images_included
+    metadata["image_payload_bytes"] = total_bytes if images_included else 0
+    return [
+        json.dumps(metadata, ensure_ascii=False),
+        *([Image(data=frame, format="PNG") for frame in frames] if images_included else []),
+    ]
+
+
+@mcp.tool(
     name="eden_get_logs",
     description=(
         "Read the tail of Eden's eden_log.txt. Optionally return only lines containing a "
@@ -254,12 +412,18 @@ def take_screenshot(save_to: str | None = None, session_id: str | None = None):
 def get_logs(
     tail_lines: int = 200,
     contains: str | None = None,
+    cursor: str | None = None,
+    minimum_level: Literal[
+        "trace", "debug", "info", "notice", "warning", "error", "critical", "unknown"
+    ] = "trace",
     max_bytes: int = 1_000_000,
     session_id: str | None = None,
 ) -> dict[str, object]:
     return _controller(session_id).get_logs(
         tail_lines=tail_lines,
         contains=contains,
+        cursor=cursor,
+        minimum_level=minimum_level,
         max_bytes=max_bytes,
     )
 
@@ -300,6 +464,106 @@ def diagnose_game_issue(
         else None
     }
     return report
+
+
+@mcp.tool(
+    name="eden_export_diagnostics",
+    description=(
+        "Export a bounded, path-redacted ZIP containing a diagnostic report, structured log "
+        "entries, manifest hashes, and an optional screenshot. Keys, firmware, game content, "
+        "patches, saves, configuration, environment variables, and tokens are excluded."
+    ),
+    annotations=ToolAnnotations(title="Export Eden Diagnostics"),
+)
+def export_diagnostics(
+    focus: Literal[
+        "all", "game_load_failure", "patch_loop", "video_loop", "patch_not_applied"
+    ] = "all",
+    tail_lines: int = 2_000,
+    context_lines: int = 2,
+    max_events: int = 100,
+    max_bytes: int = 2_000_000,
+    include_screenshot: bool = False,
+    redact_paths: bool = True,
+    session_id: str | None = None,
+) -> dict[str, object]:
+    return _controller(session_id).export_diagnostics(
+        focus=focus,
+        tail_lines=tail_lines,
+        context_lines=context_lines,
+        max_events=max_events,
+        max_bytes=max_bytes,
+        include_screenshot=include_screenshot,
+        redact_paths=redact_paths,
+    )
+
+
+@mcp.tool(
+    name="eden_get_runtime_metrics",
+    description=(
+        "Sample control status and summarize bounded FPS, frame-time, shader, and video signals "
+        "from current runtime evidence. Unavailable counters are returned as null."
+    ),
+    annotations=ToolAnnotations(
+        title="Get Eden Runtime Metrics", readOnlyHint=True, idempotentHint=True
+    ),
+)
+def get_runtime_metrics(
+    sample_ms: int = 1_000,
+    session_id: str | None = None,
+) -> dict[str, object]:
+    return _controller(session_id).runtime_metrics(sample_ms=sample_ms)
+
+
+@mcp.tool(
+    name="eden_advise_compatibility",
+    description=(
+        "Return ranked, reversible compatibility experiments from current diagnostics and metrics. "
+        "This tool never changes emulator settings."
+    ),
+    annotations=ToolAnnotations(
+        title="Advise Eden Compatibility", readOnlyHint=True, idempotentHint=True
+    ),
+)
+def advise_compatibility(
+    focus: Literal[
+        "all", "game_load_failure", "patch_loop", "video_loop", "patch_not_applied"
+    ] = "all",
+    session_id: str | None = None,
+) -> dict[str, object]:
+    return _controller(session_id).compatibility_advice(focus=focus)
+
+
+@mcp.tool(
+    name="eden_list_artifacts",
+    description="List only diagnostic artifacts generated by Eden MCP and their bounded sizes.",
+    annotations=ToolAnnotations(
+        title="List Eden Diagnostic Artifacts", readOnlyHint=True, idempotentHint=True
+    ),
+)
+def list_artifacts(session_id: str | None = None) -> dict[str, object]:
+    return _controller(session_id).list_artifacts()
+
+
+@mcp.tool(
+    name="eden_cleanup_artifacts",
+    description=(
+        "Apply retention only to Eden MCP diagnostic bundle names. Defaults to dry-run; game, "
+        "profile, patch, save, key, firmware, and arbitrary user files are outside scope."
+    ),
+    annotations=ToolAnnotations(title="Clean Eden Diagnostic Artifacts", destructiveHint=True),
+)
+def cleanup_artifacts(
+    older_than_days: int = 30,
+    keep_latest: int = 5,
+    dry_run: bool = True,
+    session_id: str | None = None,
+) -> dict[str, object]:
+    return _controller(session_id).cleanup_artifacts(
+        older_than_days=older_than_days,
+        keep_latest=keep_latest,
+        dry_run=dry_run,
+    )
 
 
 def main() -> None:

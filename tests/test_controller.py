@@ -17,11 +17,43 @@ class _RunningProcess:
     def poll() -> None:
         return None
 
+    def wait(self, timeout: float | None = None) -> int:
+        self.returncode = 0
+        return 0
+
+    def terminate(self) -> None:
+        self.returncode = 0
+
+    def kill(self) -> None:
+        self.returncode = -9
+
 
 class _ReadyControl:
     def request(self, method: str, **_kwargs):
         assert method == "status"
         return {"running": True, "ready": True}
+
+
+class _DelayedControl:
+    def __init__(self) -> None:
+        self.available = False
+        self.ready = False
+        self.load_requests = 0
+
+    def ping(self) -> bool:
+        return self.available
+
+    def request(self, method: str, _params=None, **_kwargs):
+        if method == "load_game":
+            self.load_requests += 1
+            return {}
+        if method == "status":
+            return {"running": True, "ready": self.ready}
+        if method == "screen_size":
+            return {"width": 1280, "height": 720}
+        if method == "shutdown":
+            return {}
+        raise AssertionError(method)
 
 
 def test_config_requires_executable() -> None:
@@ -182,6 +214,77 @@ def test_wait_for_game_ready() -> None:
         "running": True,
         "ready": True,
     }
+
+
+def test_launch_timeout_is_retryable_without_starting_a_second_process(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    executable = tmp_path / "eden.exe"
+    game = tmp_path / "game.nsp"
+    executable.write_bytes(b"exe")
+    game.write_bytes(b"game")
+    process = _RunningProcess()
+    control = _DelayedControl()
+    controller = EdenController(EdenConfig(executable=executable, require_control=True))
+    monkeypatch.setattr("eden_mcp.controller.subprocess.Popen", lambda *_args, **_kwargs: process)
+    monkeypatch.setattr("eden_mcp.controller.ControlClient", lambda **_kwargs: control)
+    monkeypatch.setattr("eden_mcp.controller.IS_WINDOWS", False)
+
+    started = controller.start_game(game, timeout_s=0, keep_running_on_timeout=True)
+
+    assert started["running"] is True
+    assert started["launch"]["phase"] == "process_started"
+    assert started["launch"]["timed_out"] is True
+    assert started["launch"]["retryable"] is True
+    launch_id = started["launch"]["launch_id"]
+
+    control.available = True
+    control.ready = True
+    completed = controller.wait_for_state("game_ready", timeout_s=0, launch_id=launch_id)
+
+    assert completed["launch"]["phase"] == "game_ready"
+    assert completed["launch"]["target_reached"] is True
+    assert completed["launch"]["timed_out"] is False
+
+
+def test_update_load_request_is_not_duplicated_across_wait_retries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    executable = tmp_path / "eden.exe"
+    game = tmp_path / "game.nsp"
+    update = tmp_path / "update.nsp"
+    for path in (executable, game, update):
+        path.write_bytes(b"data")
+    process = _RunningProcess()
+    control = _DelayedControl()
+    control.available = True
+    controller = EdenController(EdenConfig(executable=executable, require_control=True))
+    monkeypatch.setattr("eden_mcp.controller.subprocess.Popen", lambda *_args, **_kwargs: process)
+    monkeypatch.setattr("eden_mcp.controller.ControlClient", lambda **_kwargs: control)
+    monkeypatch.setattr("eden_mcp.controller.IS_WINDOWS", False)
+
+    started = controller.start_game(
+        game,
+        update_path=update,
+        timeout_s=0,
+        keep_running_on_timeout=True,
+    )
+    controller.wait_for_state("game_ready", timeout_s=0)
+
+    assert started["launch"]["phase"] == "load_requested"
+    assert control.load_requests == 1
+
+
+def test_wait_for_state_rejects_stale_launch_id() -> None:
+    controller = EdenController(EdenConfig())
+    controller._process = _RunningProcess()  # type: ignore[assignment]
+    from eden_mcp.launch import LaunchState
+
+    controller._launch = LaunchState("current", "game_ready")
+    controller._launch.transition("process_started")
+
+    with pytest.raises(ValueError, match="does not match"):
+        controller.wait_for_state("game_ready", timeout_s=0, launch_id="stale")
 
 
 def test_diagnostic_status_preserves_last_launch_context(tmp_path: Path) -> None:

@@ -6,6 +6,7 @@ from eden_mcp.logs import (
     build_game_diagnostic,
     candidate_log_paths,
     parse_log_line,
+    read_log_page,
     read_log_tail,
     resolve_log_path,
 )
@@ -34,6 +35,36 @@ def test_read_log_validates_limits(tmp_path: Path) -> None:
         read_log_tail(log, tail_lines=0)
     with pytest.raises(ValueError, match="max_bytes"):
         read_log_tail(log, max_bytes=100)
+
+
+def test_opaque_log_cursor_returns_only_new_entries(tmp_path: Path) -> None:
+    log = tmp_path / "eden_log.txt"
+    log.write_text("[Info] first\n[Warning] second\n", encoding="utf-8")
+
+    initial = read_log_page(log, limit=10)
+    log.write_text(
+        "[Info] first\n[Warning] second\n[Error] third\n",
+        encoding="utf-8",
+    )
+    following = read_log_page(log, cursor=initial["next_cursor"], limit=10)
+
+    assert [entry["message"] for entry in following["entries"]] == ["third"]
+    assert following["cursor_reset"] is False
+    assert "/" not in following["next_cursor"]
+
+
+def test_opaque_log_cursor_reports_rotation(tmp_path: Path) -> None:
+    log = tmp_path / "eden_log.txt"
+    log.write_text("[Info] old\n", encoding="utf-8")
+    initial = read_log_page(log)
+    log.unlink()
+    log.write_text("[Error] new\n", encoding="utf-8")
+
+    following = read_log_page(log, cursor=initial["next_cursor"])
+
+    assert following["cursor_reset"] is True
+    assert following["cursor_reset_reason"] == "log_rotated"
+    assert following["entries"][0]["message"] == "new"
 
 
 def test_resolve_log_path_prefers_existing_portable_log(
@@ -120,6 +151,21 @@ def test_successful_patch_repetition_is_not_a_patch_loop(tmp_path: Path) -> None
     hint = focused["observations"]["hints"][0]
     assert hint["confidence"] == "low"
     assert "rendered Korean" in hint["summary"]
+
+
+def test_benign_firmware_warning_is_not_a_game_load_failure(tmp_path: Path) -> None:
+    log = tmp_path / "eden_log.txt"
+    log.write_text(
+        "[ 1.0] Service <Warning> core.cpp:10:GetFirmware: "
+        "called, using hardcoded firmware version 22.5.0\n",
+        encoding="utf-8",
+    )
+
+    report = build_game_diagnostic(log, status={"running": True})
+
+    assert "game_load_failure" not in {
+        item["category"] for item in report["observations"]["hints"]
+    }
 
 
 def test_diagnostic_uses_non_empty_rotated_log(tmp_path: Path) -> None:
