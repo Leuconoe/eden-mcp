@@ -421,15 +421,12 @@ def _build_hints(
     status: dict[str, Any],
 ) -> list[dict[str, Any]]:
     hints: list[dict[str, Any]] = []
-    severe = [
-        entry for entry in entries if _SEVERITY_RANK[entry.level] >= _SEVERITY_RANK["warning"]
-    ]
 
     load_entries = [
         entry
         for entry in entries
         if _LOAD_SUBJECT.search(entry.message)
-        and (_NEGATIVE.search(entry.message) or entry in severe)
+        and (_NEGATIVE.search(entry.message) or entry.level in {"error", "critical"})
     ]
     start_error = status.get("last_start_error")
     exited = not status.get("running", False) and status.get("return_code") not in {None, 0}

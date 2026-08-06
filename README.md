@@ -585,7 +585,7 @@ endpoint는 Qt frontend에만 추가되어 있으며 ordinary launch에서는 �
 현재 `develop` 구현은 다음 조건으로 검증됩니다. v0.4.0 안정 릴리즈에는 이 절의 신규 도구가
 아직 모두 포함되지 않았습니다.
 
-- Python 테스트 81개 통과
+- Python 테스트 82개 통과
 - Ruff 검사 통과
 - MCP 도구 25개 및 capability resource schema 노출 확인
 - 실제 대기 게임의 base `0100071022110000`/update `0100071022110800` 정규화 검증

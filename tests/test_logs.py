@@ -153,6 +153,21 @@ def test_successful_patch_repetition_is_not_a_patch_loop(tmp_path: Path) -> None
     assert "rendered Korean" in hint["summary"]
 
 
+def test_benign_firmware_warning_is_not_a_game_load_failure(tmp_path: Path) -> None:
+    log = tmp_path / "eden_log.txt"
+    log.write_text(
+        "[ 1.0] Service <Warning> core.cpp:10:GetFirmware: "
+        "called, using hardcoded firmware version 22.5.0\n",
+        encoding="utf-8",
+    )
+
+    report = build_game_diagnostic(log, status={"running": True})
+
+    assert "game_load_failure" not in {
+        item["category"] for item in report["observations"]["hints"]
+    }
+
+
 def test_diagnostic_uses_non_empty_rotated_log(tmp_path: Path) -> None:
     current = tmp_path / "eden_log.txt"
     current.write_text("", encoding="utf-8")
