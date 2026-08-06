@@ -30,6 +30,7 @@ from .errors import (
 from .keys import normalize_key
 from .launch import LAUNCH_TARGETS, TERMINAL_PHASES, LaunchState
 from .logs import build_game_diagnostic, read_log_tail, resolve_log_path
+from .visual import analyze_frame_sequence, frame_metadata
 
 
 class EdenController:
@@ -511,6 +512,53 @@ class EdenController:
             with Image.open(io.BytesIO(data)) as image:
                 self._last_screen_size = image.size
             return data, output
+
+    def capture_sequence(
+        self,
+        *,
+        count: int = 4,
+        interval_ms: int = 1_000,
+        threshold: float = 0.01,
+    ) -> tuple[dict[str, Any], list[bytes]]:
+        with self._lock:
+            if count < 2 or count > 12:
+                raise ValueError("count must be between 2 and 12")
+            if interval_ms < 0 or interval_ms > 10_000:
+                raise ValueError("interval_ms must be between 0 and 10000")
+            if (count - 1) * interval_ms > 60_000:
+                raise ValueError("capture sequence duration cannot exceed 60 seconds")
+
+            frames: list[bytes] = []
+            metadata: list[dict[str, Any]] = []
+            for index in range(count):
+                if index:
+                    time.sleep(interval_ms / 1_000)
+                captured_at = datetime.now(UTC).isoformat()
+                data, _ = self.screenshot()
+                frames.append(data)
+                metadata.append(
+                    {
+                        "index": index,
+                        "captured_at": captured_at,
+                        **frame_metadata(data),
+                    }
+                )
+
+            analysis = analyze_frame_sequence(frames, threshold=threshold)
+            for index, item in enumerate(metadata):
+                item["difference_from_previous"] = (
+                    None if index == 0 else analysis["adjacent_differences"][index - 1]
+                )
+            return (
+                {
+                    "captured_at": datetime.now(UTC).isoformat(),
+                    "count": count,
+                    "interval_ms": interval_ms,
+                    "frames": metadata,
+                    "analysis": analysis,
+                },
+                frames,
+            )
 
     def get_logs(
         self,

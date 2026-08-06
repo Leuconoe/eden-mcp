@@ -303,6 +303,36 @@ def take_screenshot(save_to: str | None = None, session_id: str | None = None):
 
 
 @mcp.tool(
+    name="eden_capture_sequence",
+    description=(
+        "Capture 2-12 native frames over time and report perceptual differences, sampled frame "
+        "hashes, and frozen/periodic/moving classification for visual loop evidence."
+    ),
+    annotations=ToolAnnotations(title="Capture Eden Frame Sequence", readOnlyHint=True),
+)
+def capture_sequence(
+    count: int = 4,
+    interval_ms: int = 1_000,
+    threshold: float = 0.01,
+    include_images: bool = True,
+    session_id: str | None = None,
+):
+    metadata, frames = _controller(session_id).capture_sequence(
+        count=count,
+        interval_ms=interval_ms,
+        threshold=threshold,
+    )
+    total_bytes = sum(len(frame) for frame in frames)
+    images_included = include_images and total_bytes <= 24 * 1024 * 1024
+    metadata["images_included"] = images_included
+    metadata["image_payload_bytes"] = total_bytes if images_included else 0
+    return [
+        json.dumps(metadata, ensure_ascii=False),
+        *([Image(data=frame, format="PNG") for frame in frames] if images_included else []),
+    ]
+
+
+@mcp.tool(
     name="eden_get_logs",
     description=(
         "Read the tail of Eden's eden_log.txt. Optionally return only lines containing a "
