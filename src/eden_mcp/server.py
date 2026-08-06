@@ -246,6 +246,26 @@ def press_button(
 
 
 @mcp.tool(
+    name="eden_run_input_script",
+    description=(
+        "Run a validated sequence of waits, key/button actions, Switch button chords, touches, "
+        "and visual-change checkpoints. Held inputs are released after failures and by default at "
+        "normal completion. Analog steps are rejected until the control protocol supports them."
+    ),
+    annotations=ToolAnnotations(title="Run Eden Input Script", destructiveHint=True),
+)
+def run_input_script(
+    steps: list[dict[str, object]],
+    release_at_end: bool = True,
+    session_id: str | None = None,
+) -> dict[str, object]:
+    return _controller(session_id).run_input_script(
+        steps,
+        release_at_end=release_at_end,
+    )
+
+
+@mcp.tool(
     name="eden_touch_screen",
     description=(
         "Touch Eden at screenshot pixel coordinates. Supports tap, long_press, swipe, down, move, "

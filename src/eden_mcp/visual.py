@@ -65,6 +65,10 @@ def frame_metadata(data: bytes) -> dict[str, Any]:
     }
 
 
+def frame_difference(left: bytes, right: bytes) -> float:
+    return _difference(_thumbnail(left), _thumbnail(right))
+
+
 def _thumbnail(data: bytes) -> bytes:
     with Image.open(io.BytesIO(data)) as image:
         grayscale = image.convert("L").resize(THUMBNAIL_SIZE, Image.Resampling.LANCZOS)

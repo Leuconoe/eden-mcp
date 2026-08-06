@@ -30,7 +30,7 @@ from .errors import (
 from .keys import normalize_key
 from .launch import LAUNCH_TARGETS, TERMINAL_PHASES, LaunchState
 from .logs import build_game_diagnostic, read_log_tail, resolve_log_path
-from .visual import analyze_frame_sequence, frame_metadata
+from .visual import analyze_frame_sequence, frame_difference, frame_metadata
 
 
 class EdenController:
@@ -458,6 +458,316 @@ class EdenController:
                 "hold_ms": hold_ms,
                 "player": player,
             }
+
+    def press_button_chord(
+        self,
+        buttons: list[str],
+        *,
+        hold_ms: int = 100,
+        player: int = 0,
+    ) -> dict[str, Any]:
+        with self._lock:
+            self._require_running()
+            if not buttons or len(buttons) > 16:
+                raise ValueError("buttons must contain between 1 and 16 entries")
+            normalized = list(dict.fromkeys(normalize_button(item) for item in buttons))
+            if hold_ms < 0 or hold_ms > 10_000:
+                raise ValueError("hold_ms must be between 0 and 10000")
+            if player < 0 or player > 9:
+                raise ValueError("player must be between 0 and 9")
+            if self._control is None:
+                raise EdenControlRequiredError(
+                    "Switch button chords require the in-process Eden control endpoint"
+                )
+
+            pressed: list[str] = []
+            try:
+                for button in normalized:
+                    self._control.request(
+                        "button",
+                        {"button": button, "action": "down", "hold_ms": 0, "player": player},
+                    )
+                    pressed.append(button)
+                if hold_ms:
+                    time.sleep(hold_ms / 1_000)
+            finally:
+                for button in reversed(pressed):
+                    with suppress(OSError, TimeoutError, EdenControlProtocolError):
+                        self._control.request(
+                            "button",
+                            {"button": button, "action": "up", "hold_ms": 0, "player": player},
+                        )
+            return {"buttons": normalized, "hold_ms": hold_ms, "player": player}
+
+    def run_input_script(
+        self,
+        steps: list[dict[str, Any]],
+        *,
+        release_at_end: bool = True,
+    ) -> dict[str, Any]:
+        with self._lock:
+            self._require_running()
+            self._validate_input_steps(steps)
+            started_at = datetime.now(UTC)
+            results: list[dict[str, Any]] = []
+            held_buttons: list[tuple[str, int]] = []
+            held_keys: list[str] = []
+            error: dict[str, Any] | None = None
+            try:
+                for index, step in enumerate(steps):
+                    step_started = time.monotonic()
+                    try:
+                        result = self._run_input_step(
+                            step,
+                            held_buttons=held_buttons,
+                            held_keys=held_keys,
+                        )
+                    except Exception as exc:
+                        error = {
+                            "step": index,
+                            "operation": step["op"],
+                            "type": type(exc).__name__,
+                            "message": str(exc),
+                        }
+                        results.append(
+                            {
+                                "index": index,
+                                "operation": step["op"],
+                                "ok": False,
+                                "duration_ms": round((time.monotonic() - step_started) * 1_000, 3),
+                                "error": error,
+                            }
+                        )
+                        break
+                    results.append(
+                        {
+                            "index": index,
+                            "operation": step["op"],
+                            "ok": True,
+                            "duration_ms": round((time.monotonic() - step_started) * 1_000, 3),
+                            "result": result,
+                        }
+                    )
+            finally:
+                if error is not None or release_at_end:
+                    self._release_script_inputs(held_buttons, held_keys)
+
+            finished_at = datetime.now(UTC)
+            return {
+                "started_at": started_at.isoformat(),
+                "finished_at": finished_at.isoformat(),
+                "duration_ms": round((finished_at - started_at).total_seconds() * 1_000, 3),
+                "completed": error is None and len(results) == len(steps),
+                "steps_requested": len(steps),
+                "steps_completed": sum(item["ok"] for item in results),
+                "results": results,
+                "error": error,
+                "inputs_released": error is not None or release_at_end,
+            }
+
+    def _run_input_step(
+        self,
+        step: dict[str, Any],
+        *,
+        held_buttons: list[tuple[str, int]],
+        held_keys: list[str],
+    ) -> dict[str, Any]:
+        operation = step["op"]
+        if operation == "wait":
+            duration_ms = int(step.get("duration_ms", 0))
+            if duration_ms:
+                time.sleep(duration_ms / 1_000)
+            return {"duration_ms": duration_ms}
+        if operation == "button_chord":
+            return self.press_button_chord(
+                list(step["buttons"]),
+                hold_ms=int(step.get("hold_ms", 100)),
+                player=int(step.get("player", 0)),
+            )
+        if operation == "button":
+            action = str(step.get("action", "tap"))
+            player = int(step.get("player", 0))
+            result = self.press_button(
+                str(step["button"]),
+                action=action,
+                hold_ms=int(step.get("hold_ms", 50)),
+                player=player,
+            )
+            marker = (str(result["button"]), player)
+            if action == "down" and marker not in held_buttons:
+                held_buttons.append(marker)
+            elif action == "up" and marker in held_buttons:
+                held_buttons.remove(marker)
+            return result
+        if operation == "key":
+            action = str(step.get("action", "tap"))
+            result = self.press_key(
+                str(step["key"]),
+                action=action,
+                hold_ms=int(step.get("hold_ms", 50)),
+                modifiers=list(step.get("modifiers", [])),
+            )
+            marker = str(result["key"])
+            if action == "down" and marker not in held_keys:
+                held_keys.append(marker)
+            elif action == "up" and marker in held_keys:
+                held_keys.remove(marker)
+            return result
+        if operation == "touch":
+            return self.touch(
+                float(step["x"]),
+                float(step["y"]),
+                action=str(step.get("action", "tap")),
+                end_x=float(step["end_x"]) if step.get("end_x") is not None else None,
+                end_y=float(step["end_y"]) if step.get("end_y") is not None else None,
+                duration_ms=int(step.get("duration_ms", 100)),
+                finger_id=int(step.get("finger_id", 0)),
+                source_width=int(step["source_width"])
+                if step.get("source_width") is not None
+                else None,
+                source_height=int(step["source_height"])
+                if step.get("source_height") is not None
+                else None,
+            )
+        if operation == "wait_visual_change":
+            baseline, _ = self.screenshot()
+            timeout_ms = int(step.get("timeout_ms", 10_000))
+            poll_ms = int(step.get("poll_ms", 500))
+            threshold = float(step.get("threshold", 0.01))
+            deadline = time.monotonic() + timeout_ms / 1_000
+            last_difference = 0.0
+            captures = 1
+            while time.monotonic() < deadline:
+                time.sleep(min(poll_ms / 1_000, max(0.0, deadline - time.monotonic())))
+                current, _ = self.screenshot()
+                captures += 1
+                last_difference = frame_difference(baseline, current)
+                if last_difference > threshold:
+                    return {
+                        "changed": True,
+                        "difference": last_difference,
+                        "threshold": threshold,
+                        "captures": captures,
+                    }
+            raise TimeoutError(
+                f"No visual change above {threshold:.4f} within {timeout_ms}ms "
+                f"(last_difference={last_difference:.4f})"
+            )
+        raise AssertionError(operation)
+
+    def _release_script_inputs(
+        self, held_buttons: list[tuple[str, int]], held_keys: list[str]
+    ) -> None:
+        for button, player in reversed(held_buttons):
+            with suppress(Exception):
+                self.press_button(button, action="up", hold_ms=0, player=player)
+        for key in reversed(held_keys):
+            with suppress(Exception):
+                self.press_key(key, action="up", hold_ms=0)
+        held_buttons.clear()
+        held_keys.clear()
+
+    @staticmethod
+    def _validate_input_steps(steps: list[dict[str, Any]]) -> None:
+        if not steps or len(steps) > 100:
+            raise ValueError("steps must contain between 1 and 100 operations")
+        allowed: dict[str, set[str]] = {
+            "wait": {"op", "duration_ms"},
+            "button": {"op", "button", "action", "hold_ms", "player"},
+            "button_chord": {"op", "buttons", "hold_ms", "player"},
+            "key": {"op", "key", "action", "hold_ms", "modifiers"},
+            "touch": {
+                "op",
+                "x",
+                "y",
+                "action",
+                "end_x",
+                "end_y",
+                "duration_ms",
+                "finger_id",
+                "source_width",
+                "source_height",
+            },
+            "wait_visual_change": {"op", "timeout_ms", "poll_ms", "threshold"},
+        }
+        budget_ms = 0
+        for index, step in enumerate(steps):
+            if not isinstance(step, dict) or not isinstance(step.get("op"), str):
+                raise ValueError(f"steps[{index}] must be an object with an op string")
+            operation = step["op"]
+            if operation not in allowed:
+                raise ValueError(f"Unsupported steps[{index}].op: {operation}")
+            unknown = set(step).difference(allowed[operation])
+            if unknown:
+                raise ValueError(f"Unknown fields in steps[{index}]: {', '.join(sorted(unknown))}")
+            if operation == "wait":
+                duration_ms = int(step.get("duration_ms", 0))
+                if duration_ms < 0 or duration_ms > 60_000:
+                    raise ValueError(f"steps[{index}].duration_ms must be between 0 and 60000")
+                budget_ms += duration_ms
+            elif operation in {"button", "button_chord", "key"}:
+                hold_ms = int(step.get("hold_ms", 100 if operation == "button_chord" else 50))
+                if hold_ms < 0 or hold_ms > 10_000:
+                    raise ValueError(f"steps[{index}].hold_ms must be between 0 and 10000")
+                budget_ms += hold_ms
+                if operation == "button":
+                    if not isinstance(step.get("button"), str):
+                        raise ValueError(f"steps[{index}].button is required")
+                    normalize_button(str(step["button"]))
+                    if step.get("action", "tap") not in {"tap", "down", "up"}:
+                        raise ValueError(f"steps[{index}].action must be tap, down, or up")
+                    player = int(step.get("player", 0))
+                    if player < 0 or player > 9:
+                        raise ValueError(f"steps[{index}].player must be between 0 and 9")
+                elif operation == "button_chord":
+                    buttons = step.get("buttons")
+                    if not isinstance(buttons, list) or not 1 <= len(buttons) <= 16:
+                        raise ValueError(f"steps[{index}].buttons must contain 1-16 buttons")
+                    if not all(isinstance(item, str) for item in buttons):
+                        raise ValueError(f"steps[{index}].buttons must contain strings")
+                    for button in buttons:
+                        normalize_button(button)
+                else:
+                    if not isinstance(step.get("key"), str):
+                        raise ValueError(f"steps[{index}].key is required")
+                    normalize_key(str(step["key"]))
+                    if step.get("action", "tap") not in {"tap", "down", "up"}:
+                        raise ValueError(f"steps[{index}].action must be tap, down, or up")
+                    modifiers = step.get("modifiers", [])
+                    if not isinstance(modifiers, list) or not all(
+                        isinstance(item, str) for item in modifiers
+                    ):
+                        raise ValueError(f"steps[{index}].modifiers must contain strings")
+                    for modifier in modifiers:
+                        normalize_key(modifier)
+            elif operation == "touch":
+                if step.get("x") is None or step.get("y") is None:
+                    raise ValueError(f"steps[{index}].x and y are required")
+                action = step.get("action", "tap")
+                if action not in {"tap", "long_press", "swipe", "down", "move", "up"}:
+                    raise ValueError(f"steps[{index}].action is invalid")
+                if action == "swipe" and (step.get("end_x") is None or step.get("end_y") is None):
+                    raise ValueError(f"steps[{index}] swipe requires end_x and end_y")
+                duration_ms = int(step.get("duration_ms", 100))
+                if duration_ms < 0 or duration_ms > 10_000:
+                    raise ValueError(f"steps[{index}].duration_ms must be between 0 and 10000")
+                finger_id = int(step.get("finger_id", 0))
+                if finger_id < 0 or finger_id > 15:
+                    raise ValueError(f"steps[{index}].finger_id must be between 0 and 15")
+                budget_ms += duration_ms
+            elif operation == "wait_visual_change":
+                timeout_ms = int(step.get("timeout_ms", 10_000))
+                poll_ms = int(step.get("poll_ms", 500))
+                threshold = float(step.get("threshold", 0.01))
+                if timeout_ms < 50 or timeout_ms > 60_000:
+                    raise ValueError(f"steps[{index}].timeout_ms must be between 50 and 60000")
+                if poll_ms < 50 or poll_ms > 10_000:
+                    raise ValueError(f"steps[{index}].poll_ms must be between 50 and 10000")
+                if threshold < 0 or threshold > 0.25:
+                    raise ValueError(f"steps[{index}].threshold must be between 0 and 0.25")
+                budget_ms += timeout_ms
+        if budget_ms < 0 or budget_ms > 300_000:
+            raise ValueError("declared input script duration must be between 0 and 300000ms")
 
     def screen_size(self) -> tuple[int, int]:
         self._require_running()
