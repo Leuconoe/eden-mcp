@@ -1,0 +1,42 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "eden-mcp"
+version = "0.4.0"
+description = "Model Context Protocol server for automating the Eden Nintendo Switch emulator"
+readme = "docs/eden-mcp.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+authors = [{ name = "Leuconoe" }]
+dependencies = [
+    "fastmcp>=2.14.0",
+    "pillow>=11.2.1",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.3.0",
+    "pytest-cov>=6.0.0",
+    "ruff>=0.12.0",
+]
+
+[project.scripts]
+eden-mcp = "eden_mcp.server:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/eden_mcp"]
+
+[tool.pytest.ini_options]
+addopts = "-ra"
+pythonpath = ["src"]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+extend-exclude = ["plugins", ".agents"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM"]

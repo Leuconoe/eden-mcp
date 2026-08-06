@@ -1,0 +1,515 @@
+from __future__ import annotations
+
+import base64
+import io
+import os
+import secrets
+import subprocess
+import tempfile
+import threading
+import time
+from contextlib import suppress
+from pathlib import Path
+from typing import Any
+
+from PIL import Image
+
+from .buttons import normalize_button
+from .config import EdenConfig
+from .control import ControlClient, control_process_environment, reserve_loopback_port
+from .desktop import IS_WINDOWS, WindowsDesktopAdapter
+from .errors import (
+    EdenControlProtocolError,
+    EdenControlRequiredError,
+    EdenMcpError,
+    EdenNotRunningError,
+    EdenWindowError,
+)
+from .keys import normalize_key
+from .logs import read_log_tail, resolve_log_path
+
+
+class EdenController:
+    """Owns one Eden process and routes automation through the best available backend."""
+
+    def __init__(self, config: EdenConfig | None = None) -> None:
+        self.config = config or EdenConfig.from_env()
+        self._process: subprocess.Popen[bytes] | None = None
+        self._desktop: WindowsDesktopAdapter | None = None
+        self._control: ControlClient | None = None
+        self._base_path: Path | None = None
+        self._update_path: Path | None = None
+        self._last_screen_size: tuple[int, int] | None = None
+        self._lock = threading.RLock()
+
+    @property
+    def is_running(self) -> bool:
+        return self._process is not None and self._process.poll() is None
+
+    def start_game(
+        self,
+        base_path: str | os.PathLike[str],
+        *,
+        update_path: str | os.PathLike[str] | None = None,
+        eden_path: str | os.PathLike[str] | None = None,
+        fullscreen: bool = False,
+    ) -> dict[str, Any]:
+        with self._lock:
+            config = self.config.with_executable(eden_path)
+            executable = config.resolve_executable()
+            self.config = config
+            base = self._game_file(base_path, "base game")
+            update = self._game_file(update_path, "update") if update_path else None
+
+            if self.is_running:
+                self.stop()
+
+            port = reserve_loopback_port()
+            token = secrets.token_urlsafe(32)
+            control = ControlClient(port=port, token=token, timeout_s=config.request_timeout_s)
+            environment = control_process_environment(port, token)
+
+            arguments = [str(executable)]
+            if fullscreen:
+                arguments.append("-f")
+            if update is None:
+                arguments.extend(["-g", str(base)])
+
+            try:
+                self._process = subprocess.Popen(
+                    arguments,
+                    cwd=str(executable.parent),
+                    env=environment,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+            except OSError as exc:
+                raise EdenMcpError(f"Failed to start Eden at {executable}: {exc}") from exc
+            self._base_path = base
+            self._update_path = update
+            self._control = None
+            self._desktop = None
+            self._last_screen_size = None
+
+            try:
+                self._control = self._wait_for_control(
+                    control,
+                    timeout_s=(
+                        config.startup_timeout_s if update is not None else config.control_timeout_s
+                    ),
+                )
+                if self._control is None and config.require_control:
+                    raise EdenControlRequiredError(
+                        "The configured Eden binary does not expose eden-control. "
+                        "EDEN_REQUIRE_CONTROL is enabled; install the matching standalone MCP "
+                        "build or disable this guard to use the reduced Windows fallback."
+                    )
+                if update is not None:
+                    if self._control is None:
+                        raise EdenControlRequiredError(
+                            "A separate update file requires an Eden build with the eden-control "
+                            "endpoint. The current upstream build has no non-interactive update "
+                            "installation API."
+                        )
+                    self._control.request(
+                        "load_game",
+                        {"base_path": str(base), "update_path": str(update)},
+                        timeout_s=config.update_timeout_s,
+                    )
+
+                if self._control is not None:
+                    self._wait_for_game_ready(timeout_s=config.startup_timeout_s)
+
+                if IS_WINDOWS:
+                    desktop = WindowsDesktopAdapter(self._process.pid)
+                    try:
+                        desktop.wait_for_window(config.startup_timeout_s)
+                    except EdenWindowError:
+                        if self._control is None:
+                            raise
+                    else:
+                        self._desktop = desktop
+                elif self._control is None:
+                    raise EdenWindowError(
+                        "No Eden control endpoint was detected and the desktop fallback is "
+                        "currently Windows-only."
+                    )
+            except Exception:
+                self.stop()
+                raise
+
+            return self.status()
+
+    def stop(self) -> dict[str, Any]:
+        with self._lock:
+            process = self._process
+            if process is None:
+                return {"stopped": False, "reason": "no managed Eden process"}
+
+            if self._desktop is not None:
+                self._desktop.release_all()
+
+            if process.poll() is None:
+                try:
+                    if self._control is not None:
+                        self._control.request("shutdown", timeout_s=2.0)
+                except (OSError, TimeoutError, EdenControlProtocolError):
+                    pass
+                if self._control is None and self._desktop is not None:
+                    self._desktop.dismiss_update_dialogs()
+                    self._desktop.close_window()
+                try:
+                    process.wait(timeout=10.0)
+                except subprocess.TimeoutExpired:
+                    process.terminate()
+                    try:
+                        process.wait(timeout=5.0)
+                    except subprocess.TimeoutExpired:
+                        process.kill()
+                        process.wait(timeout=5.0)
+
+            pid = process.pid
+            return_code = process.returncode
+            self._process = None
+            self._desktop = None
+            self._control = None
+            self._base_path = None
+            self._update_path = None
+            self._last_screen_size = None
+            return {"stopped": True, "pid": pid, "return_code": return_code}
+
+    def status(self) -> dict[str, Any]:
+        with self._lock:
+            running = self.is_running
+            result: dict[str, Any] = {
+                "running": running,
+                "pid": self._process.pid if running and self._process else None,
+                "backend": (
+                    "eden-control"
+                    if self._control is not None
+                    else "windows-desktop"
+                    if self._desktop is not None
+                    else None
+                ),
+                "base_path": str(self._base_path) if self._base_path else None,
+                "update_path": str(self._update_path) if self._update_path else None,
+                "capabilities": self._capabilities(),
+            }
+            if not running:
+                if self._process is not None:
+                    result["return_code"] = self._process.returncode
+                return result
+
+            try:
+                width, height = self.screen_size()
+            except EdenMcpError:
+                pass
+            else:
+                result["screen"] = {"width": width, "height": height}
+            if self._desktop is not None:
+                try:
+                    info = self._desktop.window_info()
+                except EdenWindowError:
+                    pass
+                else:
+                    result["window_title"] = info.title
+            if self._control is not None:
+                with suppress(OSError, TimeoutError, EdenControlProtocolError):
+                    result["game"] = self._control.request(
+                        "status", timeout_s=min(1.0, self.config.request_timeout_s)
+                    )
+            return result
+
+    def press_key(
+        self,
+        key: str,
+        *,
+        action: str = "tap",
+        hold_ms: int = 50,
+        modifiers: list[str] | None = None,
+    ) -> dict[str, Any]:
+        with self._lock:
+            self._require_running()
+            normalized = normalize_key(key)
+            normalized_modifiers = [normalize_key(item) for item in (modifiers or [])]
+            if action not in {"tap", "down", "up"}:
+                raise ValueError("action must be tap, down, or up")
+            if hold_ms < 0 or hold_ms > 10_000:
+                raise ValueError("hold_ms must be between 0 and 10000")
+
+            if self._control is not None:
+                self._control.request(
+                    "key",
+                    {
+                        "key": normalized,
+                        "action": action,
+                        "hold_ms": hold_ms,
+                        "modifiers": normalized_modifiers,
+                    },
+                )
+            else:
+                self._require_desktop().press_key(
+                    normalized,
+                    action=action,
+                    hold_ms=hold_ms,
+                    modifiers=normalized_modifiers,
+                )
+            return {
+                "key": normalized,
+                "action": action,
+                "hold_ms": hold_ms,
+                "modifiers": normalized_modifiers,
+            }
+
+    def touch(
+        self,
+        x: float,
+        y: float,
+        *,
+        action: str = "tap",
+        end_x: float | None = None,
+        end_y: float | None = None,
+        duration_ms: int = 100,
+        finger_id: int = 0,
+        source_width: int | None = None,
+        source_height: int | None = None,
+    ) -> dict[str, Any]:
+        with self._lock:
+            self._require_running()
+            if source_width is None or source_height is None:
+                source_width, source_height = self.screen_size()
+            if finger_id < 0 or finger_id > 15:
+                raise ValueError("finger_id must be between 0 and 15")
+            params = {
+                "x": x,
+                "y": y,
+                "action": action,
+                "end_x": end_x,
+                "end_y": end_y,
+                "duration_ms": duration_ms,
+                "finger_id": finger_id,
+                "source_width": source_width,
+                "source_height": source_height,
+            }
+            if self._control is not None:
+                self._control.request("touch", params)
+            else:
+                if finger_id != 0:
+                    raise EdenControlRequiredError(
+                        "Multi-touch requires the in-process Eden control endpoint"
+                    )
+                self._require_desktop().touch(
+                    x,
+                    y,
+                    action=action,
+                    end_x=end_x,
+                    end_y=end_y,
+                    duration_ms=duration_ms,
+                    source_width=source_width,
+                    source_height=source_height,
+                )
+            return params
+
+    def press_button(
+        self,
+        button: str,
+        *,
+        action: str = "tap",
+        hold_ms: int = 50,
+        player: int = 0,
+    ) -> dict[str, Any]:
+        with self._lock:
+            self._require_running()
+            normalized = normalize_button(button)
+            if action not in {"tap", "down", "up"}:
+                raise ValueError("action must be tap, down, or up")
+            if hold_ms < 0 or hold_ms > 10_000:
+                raise ValueError("hold_ms must be between 0 and 10000")
+            if player < 0 or player > 9:
+                raise ValueError("player must be between 0 and 9")
+            if self._control is None:
+                raise EdenControlRequiredError(
+                    "Direct Switch button input requires the in-process Eden control endpoint"
+                )
+            self._control.request(
+                "button",
+                {
+                    "button": normalized,
+                    "action": action,
+                    "hold_ms": hold_ms,
+                    "player": player,
+                },
+            )
+            return {
+                "button": normalized,
+                "action": action,
+                "hold_ms": hold_ms,
+                "player": player,
+            }
+
+    def screen_size(self) -> tuple[int, int]:
+        self._require_running()
+        if self._control is not None:
+            result = self._control.request("screen_size")
+            width = int(result["width"])
+            height = int(result["height"])
+        else:
+            width, height = self._require_desktop().screen_size()
+        self._last_screen_size = (width, height)
+        return width, height
+
+    def screenshot(
+        self, *, save_to: str | os.PathLike[str] | None = None
+    ) -> tuple[bytes, Path | None]:
+        with self._lock:
+            self._require_running()
+            output = self._output_path(save_to) if save_to is not None else None
+            if self._control is not None:
+                temporary = output is None
+                if temporary:
+                    with tempfile.NamedTemporaryFile(
+                        prefix="eden-mcp-", suffix=".png", delete=False
+                    ) as handle:
+                        target = Path(handle.name)
+                    target.unlink(missing_ok=True)
+                else:
+                    target = output
+                assert target is not None
+                result = self._control.request("screenshot", {"path": str(target)})
+                if "data" in result:
+                    data = base64.b64decode(str(result["data"]), validate=True)
+                    if output is not None:
+                        output.write_bytes(data)
+                else:
+                    response_path = Path(str(result.get("path", target)))
+                    deadline = time.monotonic() + self.config.request_timeout_s
+                    while time.monotonic() < deadline and not response_path.is_file():
+                        time.sleep(0.02)
+                    if not response_path.is_file():
+                        raise EdenControlProtocolError(
+                            f"Eden reported a screenshot but no file was created: {response_path}"
+                        )
+                    data = response_path.read_bytes()
+                if temporary:
+                    target.unlink(missing_ok=True)
+            else:
+                data = self._require_desktop().screenshot_png()
+                if output is not None:
+                    output.write_bytes(data)
+
+            with Image.open(io.BytesIO(data)) as image:
+                self._last_screen_size = image.size
+            return data, output
+
+    def get_logs(
+        self,
+        *,
+        tail_lines: int = 200,
+        contains: str | None = None,
+        max_bytes: int = 1_000_000,
+    ) -> dict[str, Any]:
+        control_log_path: Path | None = None
+        if self.is_running and self._control is not None:
+            result = self._control.request("flush_logs")
+            if result.get("path"):
+                control_log_path = Path(str(result["path"]))
+        executable = self.config.executable
+        path = control_log_path or resolve_log_path(self.config.log_path, executable)
+        return read_log_tail(
+            path,
+            tail_lines=tail_lines,
+            contains=contains,
+            max_bytes=max_bytes,
+        ).as_dict()
+
+    def _wait_for_control(self, client: ControlClient, *, timeout_s: float) -> ControlClient | None:
+        deadline = time.monotonic() + timeout_s
+        while time.monotonic() < deadline:
+            if self._process is None or self._process.poll() is not None:
+                return None
+            if client.ping():
+                return client
+            time.sleep(0.1)
+        return None
+
+    def _wait_for_game_ready(self, *, timeout_s: float) -> dict[str, Any]:
+        if self._control is None:
+            raise EdenControlRequiredError("Game readiness requires the Eden control endpoint")
+        deadline = time.monotonic() + timeout_s
+        last_status: dict[str, Any] = {}
+        while time.monotonic() < deadline:
+            self._require_running()
+            try:
+                last_status = self._control.request(
+                    "status", timeout_s=min(1.0, self.config.request_timeout_s)
+                )
+            except (OSError, TimeoutError, EdenControlProtocolError):
+                time.sleep(0.1)
+                continue
+            if last_status.get("ready") is True:
+                return last_status
+            time.sleep(0.1)
+        raise EdenControlProtocolError(
+            f"Timed out after {timeout_s:.1f}s waiting for Eden's first frame "
+            f"(last_status={last_status})"
+        )
+
+    def _require_running(self) -> None:
+        if not self.is_running:
+            return_code = self._process.returncode if self._process is not None else None
+            detail = f" (return_code={return_code})" if return_code is not None else ""
+            raise EdenNotRunningError(f"No managed Eden process is running{detail}")
+
+    def _require_desktop(self) -> WindowsDesktopAdapter:
+        if self._desktop is None:
+            raise EdenWindowError("The Eden desktop window is not available")
+        return self._desktop
+
+    def _capabilities(self) -> dict[str, Any]:
+        if self._control is not None:
+            return {
+                "key_input": True,
+                "switch_buttons": True,
+                "touch": True,
+                "multi_touch": True,
+                "screenshot": True,
+                "logs": True,
+                "base_file": True,
+                "update_file": True,
+            }
+        return {
+            "key_input": self._desktop is not None,
+            "switch_buttons": False,
+            "touch": self._desktop is not None,
+            "multi_touch": False,
+            "screenshot": self._desktop is not None,
+            "logs": True,
+            "base_file": True,
+            "update_file": False,
+        }
+
+    @staticmethod
+    def _existing_file(value: str | os.PathLike[str], label: str) -> Path:
+        path = Path(value).expanduser().resolve(strict=False)
+        if not path.is_file():
+            raise FileNotFoundError(f"{label.capitalize()} file was not found: {path}")
+        return path
+
+    def _game_file(self, value: str | os.PathLike[str], label: str) -> Path:
+        path = self._existing_file(value, label)
+        roots = self.config.allowed_game_dirs
+        if roots and not any(path == root or root in path.parents for root in roots):
+            allowed = ", ".join(str(root) for root in roots)
+            raise PermissionError(
+                f"{label.capitalize()} path is outside EDEN_ALLOWED_GAME_DIRS: {allowed}"
+            )
+        return path
+
+    @staticmethod
+    def _output_path(value: str | os.PathLike[str]) -> Path:
+        path = Path(value).expanduser().resolve(strict=False)
+        if path.suffix.casefold() != ".png":
+            raise ValueError("Screenshot output path must end with .png")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        return path

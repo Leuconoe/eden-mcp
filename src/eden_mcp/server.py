@@ -1,0 +1,272 @@
+from __future__ import annotations
+
+import json
+from textwrap import dedent
+from typing import Literal
+
+from fastmcp import FastMCP
+from fastmcp.utilities.types import Image
+from mcp.types import ToolAnnotations
+
+from .controller import EdenController
+from .diagnostics import environment_report
+from .errors import EdenMcpError
+from .sessions import EdenSessionManager
+
+INSTRUCTIONS = dedent(
+    """
+    Eden MCP controls a default process plus optional isolated managed sessions.
+
+    Start a game before sending input. Coordinates for eden_touch_screen are pixels in the
+    coordinate space returned by eden_take_screenshot or eden_get_screen_size. Never reuse old
+    coordinates after the window or screenshot size changes. A separate update file needs an
+    Eden build containing the optional eden-control endpoint; upstream Eden currently has no
+    non-interactive update installation API.
+    """
+).strip()
+
+mcp = FastMCP(name="Eden-MCP", instructions=INSTRUCTIONS)
+session_manager = EdenSessionManager()
+controller = session_manager.default
+
+
+def _controller(session_id: str | None) -> EdenController:
+    return session_manager.controller_for(session_id)
+
+
+@mcp.tool(
+    name="eden_start_game",
+    description=(
+        "Start Eden and open a base game file. Optionally install/apply a separate update before "
+        "booting when the Eden control endpoint is available."
+    ),
+    annotations=ToolAnnotations(title="Start Eden Game"),
+)
+def start_game(
+    base_path: str,
+    update_path: str | None = None,
+    eden_path: str | None = None,
+    fullscreen: bool = False,
+    session_id: str | None = None,
+) -> dict[str, object]:
+    selected = _controller(session_id)
+    if session_id not in {None, "default"} and eden_path is not None:
+        raise ValueError("eden_path cannot override a managed session's isolated executable")
+    return selected.start_game(
+        base_path,
+        update_path=update_path,
+        eden_path=eden_path,
+        fullscreen=fullscreen,
+    )
+
+
+@mcp.tool(
+    name="eden_stop",
+    description="Stop the Eden process started by this MCP server.",
+    annotations=ToolAnnotations(title="Stop Eden", destructiveHint=True),
+)
+def stop(session_id: str | None = None) -> dict[str, object]:
+    return _controller(session_id).stop()
+
+
+@mcp.tool(
+    name="eden_create_session",
+    description=(
+        "Create an idle Eden session with a cloned portable profile and independent executable. "
+        "Pass the returned session_id to all normal control tools."
+    ),
+    annotations=ToolAnnotations(title="Create Isolated Eden Session", destructiveHint=True),
+)
+def create_session(session_id: str | None = None) -> dict[str, object]:
+    return session_manager.create(session_id)
+
+
+@mcp.tool(
+    name="eden_list_sessions",
+    description="List the default and managed Eden sessions with state, PID, and profile path.",
+    annotations=ToolAnnotations(title="List Eden Sessions", readOnlyHint=True),
+)
+def list_sessions() -> list[dict[str, object]]:
+    return session_manager.list()
+
+
+@mcp.tool(
+    name="eden_check_environment",
+    description=(
+        "Check standalone executable, profile, keys/NAND hints, allowed paths, session storage, "
+        "and optionally launch a short authenticated endpoint probe."
+    ),
+    annotations=ToolAnnotations(title="Check Eden Standalone Environment"),
+)
+def check_environment(probe_control: bool = False) -> dict[str, object]:
+    if probe_control and any(item["state"] == "running" for item in session_manager.list()):
+        raise EdenMcpError("Stop MCP-managed Eden sessions before probing the control endpoint")
+    return environment_report(session_manager.config, probe_control=probe_control)
+
+
+@mcp.tool(
+    name="eden_stop_session",
+    description=(
+        "Stop and forget one managed Eden session. Its isolated files are retained unless "
+        "remove_profile is true."
+    ),
+    annotations=ToolAnnotations(title="Stop Managed Eden Session", destructiveHint=True),
+)
+def stop_session(session_id: str, remove_profile: bool = False) -> dict[str, object]:
+    return session_manager.stop(session_id, remove_profile=remove_profile)
+
+
+@mcp.tool(
+    name="eden_status",
+    description="Get the managed Eden process, backend, screen, game paths, and capabilities.",
+    annotations=ToolAnnotations(title="Eden Status", readOnlyHint=True),
+)
+def status(session_id: str | None = None) -> dict[str, object]:
+    return _controller(session_id).status()
+
+
+@mcp.tool(
+    name="eden_get_screen_size",
+    description=(
+        "Get the current Eden render coordinate space in pixels. Use these dimensions for touch "
+        "coordinates when no screenshot has just been taken."
+    ),
+    annotations=ToolAnnotations(title="Eden Screen Size", readOnlyHint=True),
+)
+def get_screen_size(session_id: str | None = None) -> dict[str, int]:
+    width, height = _controller(session_id).screen_size()
+    return {"width": width, "height": height}
+
+
+@mcp.tool(
+    name="eden_press_key",
+    description=(
+        "Send a host keyboard key to Eden. The key is resolved through Eden's active input "
+        "profile. Supported names include A-Z, 0-9, F1-F24, arrows, Enter, Escape, Space, Tab, "
+        "Backspace, Delete, Home, End, PageUp/PageDown, Shift, Ctrl, Alt, and Meta."
+    ),
+    annotations=ToolAnnotations(title="Press Eden Key", destructiveHint=True),
+)
+def press_key(
+    key: str,
+    action: Literal["tap", "down", "up"] = "tap",
+    hold_ms: int = 50,
+    modifiers: list[str] | None = None,
+    session_id: str | None = None,
+) -> dict[str, object]:
+    return _controller(session_id).press_key(
+        key,
+        action=action,
+        hold_ms=hold_ms,
+        modifiers=modifiers,
+    )
+
+
+@mcp.tool(
+    name="eden_press_button",
+    description=(
+        "Send a Nintendo Switch button directly to a player through Eden's virtual gamepad. "
+        "Supported buttons are A/B/X/Y, L/R/ZL/ZR, Plus/Minus, D-pad directions, "
+        "LStick/RStick, SL/SR, Home, and Capture. Requires the Eden control endpoint."
+    ),
+    annotations=ToolAnnotations(title="Press Eden Switch Button", destructiveHint=True),
+)
+def press_button(
+    button: str,
+    action: Literal["tap", "down", "up"] = "tap",
+    hold_ms: int = 50,
+    player: int = 0,
+    session_id: str | None = None,
+) -> dict[str, object]:
+    return _controller(session_id).press_button(
+        button,
+        action=action,
+        hold_ms=hold_ms,
+        player=player,
+    )
+
+
+@mcp.tool(
+    name="eden_touch_screen",
+    description=(
+        "Touch Eden at screenshot pixel coordinates. Supports tap, long_press, swipe, down, move, "
+        "and up. For swipe, provide end_x and end_y. source_width/source_height should match the "
+        "screenshot used to choose coordinates; if omitted, the current render size is used."
+    ),
+    annotations=ToolAnnotations(title="Touch Eden Screen", destructiveHint=True),
+)
+def touch_screen(
+    x: float,
+    y: float,
+    action: Literal["tap", "long_press", "swipe", "down", "move", "up"] = "tap",
+    end_x: float | None = None,
+    end_y: float | None = None,
+    duration_ms: int = 100,
+    finger_id: int = 0,
+    source_width: int | None = None,
+    source_height: int | None = None,
+    session_id: str | None = None,
+) -> dict[str, object]:
+    return _controller(session_id).touch(
+        x,
+        y,
+        action=action,
+        end_x=end_x,
+        end_y=end_y,
+        duration_ms=duration_ms,
+        finger_id=finger_id,
+        source_width=source_width,
+        source_height=source_height,
+    )
+
+
+@mcp.tool(
+    name="eden_take_screenshot",
+    description=(
+        "Capture the current Eden render surface and return it as a PNG image. Optionally save a "
+        "copy to an absolute or relative .png path. Use the returned image's pixel dimensions for "
+        "subsequent touch coordinates. Do not cache screenshots."
+    ),
+    annotations=ToolAnnotations(title="Take Eden Screenshot"),
+)
+def take_screenshot(save_to: str | None = None, session_id: str | None = None):
+    selected = _controller(session_id)
+    data, saved_path = selected.screenshot(save_to=save_to)
+    width, height = selected.screen_size()
+    metadata = {
+        "mime_type": "image/png",
+        "width": width,
+        "height": height,
+        "saved_to": str(saved_path) if saved_path else None,
+        "bytes": len(data),
+    }
+    return [json.dumps(metadata, ensure_ascii=False), Image(data=data, format="PNG")]
+
+
+@mcp.tool(
+    name="eden_get_logs",
+    description=(
+        "Read the tail of Eden's eden_log.txt. Optionally return only lines containing a "
+        "case-insensitive substring. This also works after Eden exits."
+    ),
+    annotations=ToolAnnotations(title="Get Eden Logs", readOnlyHint=True),
+)
+def get_logs(
+    tail_lines: int = 200,
+    contains: str | None = None,
+    max_bytes: int = 1_000_000,
+    session_id: str | None = None,
+) -> dict[str, object]:
+    return _controller(session_id).get_logs(
+        tail_lines=tail_lines,
+        contains=contains,
+        max_bytes=max_bytes,
+    )
+
+
+def main() -> None:
+    mcp.run()
+
+
+if __name__ == "__main__":
+    main()

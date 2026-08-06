@@ -1,0 +1,20 @@
+[portable]
+# Relative paths are resolved from this file's directory.
+root = "."
+executable = "eden.exe"
+profile_template = "user"
+session_root = "sessions"
+
+# Empty means unrestricted. Add absolute paths for a locked-down release, for example:
+# allowed_game_dirs = ["E:/NSW/_titles/_waitng"]
+allowed_game_dirs = []
+
+# A standalone release is expected to contain the matching patched Eden binary.
+require_control = true
+session_min_free_mb = 512
+max_sessions = 4
+
+startup_timeout = 20.0
+control_timeout = 3.0
+request_timeout = 30.0
+update_timeout = 600.0
