@@ -3,6 +3,23 @@
 `eden-mcp` is a local Model Context Protocol server for automating the Eden Nintendo Switch
 emulator. It supports a patched in-process backend and a reduced Windows desktop fallback.
 
+## Required Eden build for full MCP support
+
+To use Eden MCP properly, use the matching control-enabled custom Eden build:
+
+- [Download the standalone Eden control build](https://github.com/Leuconoe/eden/releases/tag/eden-mcp-v0.4.0)
+- [Download the complete Eden MCP portable bundle](https://github.com/Leuconoe/eden-mcp/releases/tag/v0.4.0)
+- [Inspect the corresponding Eden source](https://github.com/Leuconoe/eden/tree/eden-mcp-v0.4.0)
+
+The portable MCP bundle already contains the correct `eden.exe`. Keep `require_control=true` to
+detect accidental replacement with an official, unpatched, or incompatible build.
+
+An upstream/unpatched Eden executable is supported only as a reduced Windows fallback. It can
+launch a base game and approximate host-key, single-pointer touch, visible-window screenshots, and
+log access. It cannot provide direct Switch-controller buttons, multi-touch, native screenshots
+while occluded, reliable game readiness, or non-interactive separate-update installation. These are
+endpoint capabilities, not features the Python MCP server can recreate externally.
+
 ## Tools
 
 | Tool | Purpose |
@@ -27,7 +44,7 @@ Eden processes, NAND, saves, load directories, screenshots, and logs.
 
 The desktop fallback supports base launch, host keys, one touch pointer, cropped screenshots, and
 logs. Direct Switch buttons, multi-touch, native screenshots, readiness, and separate updates require
-the patched endpoint.
+the custom build's patched endpoint.
 
 ## Portable layout
 

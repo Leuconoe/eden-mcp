@@ -2,6 +2,11 @@
 
 First public downstream release of the Eden automation server and control-enabled Windows build.
 
+> Full MCP functionality requires the matching
+> [control-enabled custom Eden build](https://github.com/Leuconoe/eden/releases/tag/eden-mcp-v0.4.0).
+> The portable ZIP already includes this build. Replacing it with an official/unpatched binary
+> leaves only the reduced Windows desktop fallback.
+
 ## Highlights
 
 - 13 MCP tools for lifecycle, isolated sessions, environment diagnosis, keyboard/controller/touch
@@ -30,6 +35,8 @@ screenshots. Users must provide their own legally obtained prerequisites.
 - Windows x64 for the bundled Eden executable.
 - Python 3.11 or later and `uv` for the portable MCP launcher.
 - Vulkan/OpenGL support and the normal Eden runtime prerequisites.
+- The matching custom Eden build for direct controller input, native screenshots, readiness,
+  multi-touch, and separate-update support.
 
 Run `eden_check_environment(probe_control=true)` after extraction and before the first game boot.
 

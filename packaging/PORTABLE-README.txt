@@ -1,6 +1,14 @@
 Eden MCP portable bundle v0.4.0
 ================================
 
+IMPORTANT: Full MCP functionality requires the control-enabled custom Eden build included in this
+archive. Do not replace eden.exe with an official/unpatched build unless the reduced Windows desktop
+fallback is intentional.
+
+Custom build: https://github.com/Leuconoe/eden/releases/tag/eden-mcp-v0.4.0
+Complete bundle: https://github.com/Leuconoe/eden-mcp/releases/tag/v0.4.0
+Corresponding source: https://github.com/Leuconoe/eden/tree/eden-mcp-v0.4.0
+
 1. Install uv: https://docs.astral.sh/uv/
 2. Start eden.exe once if needed so Eden can initialize its portable user folder.
 3. Supply your own legally obtained keys and firmware through Eden's normal UI.
