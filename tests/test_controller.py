@@ -10,6 +10,7 @@ from eden_mcp.errors import ConfigurationError, EdenNotRunningError
 
 
 class _RunningProcess:
+    pid = 123
     returncode = None
 
     @staticmethod
@@ -181,3 +182,69 @@ def test_wait_for_game_ready() -> None:
         "running": True,
         "ready": True,
     }
+
+
+def test_diagnostic_status_preserves_last_launch_context(tmp_path: Path) -> None:
+    base = tmp_path / "base.nsp"
+    update = tmp_path / "update.nsp"
+    controller = EdenController(EdenConfig())
+    controller._last_base_path = base
+    controller._last_update_path = update
+    controller._last_pid = 1234
+    controller._last_return_code = 7
+    controller._last_start_error = "EdenControlRequiredError: endpoint unavailable"
+
+    status = controller.diagnostic_status()
+
+    assert status["running"] is False
+    assert status["pid"] == 1234
+    assert status["return_code"] == 7
+    assert status["base_path"] == str(base)
+    assert status["update_path"] == str(update)
+    assert "endpoint unavailable" in status["last_start_error"]
+
+
+def test_controller_diagnostic_keeps_report_when_log_flush_fails(tmp_path: Path) -> None:
+    log = tmp_path / "eden_log.txt"
+    log.write_text("[Warning] NVDEC decoder failed", encoding="utf-8")
+    controller = EdenController(EdenConfig(log_path=log))
+    controller._process = _RunningProcess()  # type: ignore[assignment]
+
+    class _FailingControl:
+        @staticmethod
+        def request(method: str, **_kwargs):
+            if method == "flush_logs":
+                raise OSError("flush unavailable")
+            if method == "status":
+                return {"running": True}
+            if method == "screen_size":
+                return {"width": 1280, "height": 720}
+            raise AssertionError(method)
+
+    controller._control = _FailingControl()  # type: ignore[assignment]
+    report = controller.diagnose_game_issue(focus="video_loop")
+
+    assert report["logs"]["available"] is True
+    assert "flush unavailable" in report["errors"]["logFlush"]
+    assert report["observations"]["hints"][0]["category"] == "video_loop"
+
+
+def test_controller_diagnostic_keeps_logs_when_status_fails(tmp_path: Path) -> None:
+    log = tmp_path / "eden_log.txt"
+    log.write_text("[Error] NCA game load failed", encoding="utf-8")
+    controller = EdenController(EdenConfig(log_path=log))
+    controller._process = _RunningProcess()  # type: ignore[assignment]
+
+    class _StatusFailingControl:
+        @staticmethod
+        def request(method: str, **_kwargs):
+            if method == "flush_logs":
+                return {}
+            raise OSError("status unavailable")
+
+    controller._control = _StatusFailingControl()  # type: ignore[assignment]
+    report = controller.diagnose_game_issue(focus="game_load_failure")
+
+    assert report["logs"]["available"] is True
+    assert report["status"]["running"] is True
+    assert "status unavailable" in report["errors"]["status"]

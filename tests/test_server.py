@@ -1,0 +1,19 @@
+import asyncio
+
+from eden_mcp.server import mcp
+
+
+def test_diagnostic_tool_contract_is_registered() -> None:
+    tools = asyncio.run(mcp.list_tools())
+    assert len(tools) == 14
+    diagnostic = next(tool for tool in tools if tool.name == "eden_diagnose_game_issue")
+
+    assert diagnostic.parameters["properties"]["focus"]["enum"] == [
+        "all",
+        "game_load_failure",
+        "patch_loop",
+        "video_loop",
+        "patch_not_applied",
+    ]
+    assert diagnostic.annotations.readOnlyHint is True
+    assert diagnostic.annotations.idempotentHint is True

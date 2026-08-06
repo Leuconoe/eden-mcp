@@ -12,3 +12,4 @@ plugins/
 test-artifacts/
 sessions/
 docs/
+.bkit/

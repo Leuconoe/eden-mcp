@@ -264,6 +264,44 @@ def get_logs(
     )
 
 
+@mcp.tool(
+    name="eden_diagnose_game_issue",
+    description=(
+        "Collect a bounded, shareable gameplay failure report with process context, detailed "
+        "logs, repeated-message analysis, surrounding event context, and heuristic hints for "
+        "game load, patch loop, video loop, or missing patch/localization output. Partial results "
+        "are returned when status or log flushing fails."
+    ),
+    annotations=ToolAnnotations(
+        title="Diagnose Eden Gameplay Issue", readOnlyHint=True, idempotentHint=True
+    ),
+)
+def diagnose_game_issue(
+    focus: Literal[
+        "all", "game_load_failure", "patch_loop", "video_loop", "patch_not_applied"
+    ] = "all",
+    tail_lines: int = 2_000,
+    context_lines: int = 2,
+    max_events: int = 100,
+    max_bytes: int = 2_000_000,
+    session_id: str | None = None,
+) -> dict[str, object]:
+    report = _controller(session_id).diagnose_game_issue(
+        focus=focus,
+        tail_lines=tail_lines,
+        context_lines=context_lines,
+        max_events=max_events,
+        max_bytes=max_bytes,
+    )
+    report["sessionId"] = session_id or "default"
+    report["runtime"] = {
+        "configuredBackend": report.get("status", {}).get("backend")
+        if isinstance(report.get("status"), dict)
+        else None
+    }
+    return report
+
+
 def main() -> None:
     mcp.run()
 

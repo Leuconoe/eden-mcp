@@ -145,6 +145,7 @@ EDEN_CONFIG_FILE = "D:\\private-config\\eden-mcp.toml"
 | `eden_touch_screen` | tap, long press, swipe 또는 down/move/up 터치를 보냅니다. |
 | `eden_take_screenshot` | 현재 렌더 화면을 PNG로 반환하고 선택적으로 파일에 저장합니다. |
 | `eden_get_logs` | `eden_log.txt`의 제한된 tail을 읽고 문자열로 필터링합니다. |
+| `eden_diagnose_game_issue` | 상태·상세 로그·반복 패턴을 묶어 플레이 실패 원인 후보를 보고합니다. |
 
 ### 지원 입력
 
@@ -168,7 +169,7 @@ EDEN_CONFIG_FILE = "D:\\private-config\\eden-mcp.toml"
 3. `eden_status`에서 `ready=true` 확인
 4. `eden_take_screenshot`
 5. 입력/터치 도구 사용
-6. `eden_get_logs`로 오류 확인
+6. 문제가 있으면 `eden_diagnose_game_issue(focus="all")`로 상태와 로그를 함께 수집
 7. `eden_stop`
 
 ### Base + update
@@ -195,6 +196,80 @@ eden_start_game(
 관리 세션은 실행 파일을 hardlink하거나 복사하고, `user/` 템플릿을 복제한 뒤 NAND, SDMC,
 load, dump, TAS, screenshot 경로를 세션 내부로 다시 씁니다. save, update, screenshot, log가
 세션별로 분리됩니다. 프로필은 진단을 위해 기본적으로 보존됩니다.
+
+## 플레이 실패 상세 진단
+
+`eden_get_logs`는 사람이 빠르게 tail을 읽을 때 사용하고, 재현 실패를 MCP에 전달할 때는
+`eden_diagnose_game_issue`를 사용합니다. 이 도구는 에뮬레이터를 중지하거나 설정을 변경하지
+않으며 다음 자료를 한 JSON 응답으로 묶습니다.
+
+- 현재 또는 마지막 실행의 PID, 종료 코드, backend, base/update 경로와 시작 오류
+- 현재 `eden_log.txt` 또는 비어 있을 때의 회전 로그
+- 원문 로그, 파싱된 severity/category/source/message, warning/error 주변 문맥
+- severity 개수와 숫자·주소를 정규화한 반복 메시지
+- 네 가지 주요 장애 유형의 confidence, 근거 및 다음 확인 작업
+- 화면만으로 확인할 수 있는 사항과 로그 판정의 한계
+
+일반적인 수집 호출:
+
+```text
+eden_diagnose_game_issue(
+  focus="all",
+  tail_lines=2000,
+  context_lines=2,
+  max_events=100,
+  max_bytes=2000000,
+  session_id="qa-01"
+)
+```
+
+`session_id`는 문제를 재현한 세션과 같아야 합니다. 장애 직후, 다른 게임을 실행하거나 관리
+프로필을 삭제하기 전에 호출하는 것이 좋습니다. 상태 조회나 control endpoint의 `flush_logs`가
+실패해도 읽을 수 있는 로그와 실행 문맥은 그대로 반환하고, 실패한 부분만 `errors`에 기록합니다.
+
+### 네 가지 focus
+
+| `focus` | 주로 찾는 신호 | 해석 및 추가 확인 |
+|---|---|---|
+| `game_load_failure` | loader/boot/NCA/NSP/XCI/key/firmware 관련 warning·error, 비정상 종료, 시작 오류 | base/update title ID, keys와 firmware, 파일 무결성을 확인합니다. |
+| `patch_loop` | patch/mod/RomFS/ExeFS/LayeredFS의 실패·retry·reload·loop가 3회 이상 반복 | 같은 화면이 반복되는지는 시간차 스크린샷으로 별도 확인합니다. |
+| `video_loop` | video/movie/NVDEC/FFmpeg/codec/decoder/demux 오류 또는 반복 | decoder/backend 설정을 확인하고 여러 프레임이 실제로 같은지 비교합니다. |
+| `patch_not_applied` | patch가 missing/skipped/disabled/invalid/failed이거나, 지정한 update의 성공 적용 기록이 없음 | mount 성공 후에도 한글 출력은 스크린샷, 언어 설정, font glyph와 patch 우선순위로 확인합니다. |
+| `all` | 위 네 유형을 모두 평가 | 원인을 모를 때 사용하는 기본값입니다. |
+
+`focus="patch_not_applied"`는 “패치는 있는데 한글이 나오지 않음”을 조사할 때도 사용합니다.
+로그에 `PatchRomFS ... applied successfully`가 있으면 패치 적용 자체는 성공 근거로 남기되,
+화면의 한국어 문자열과 글리프가 정상이라는 뜻으로 단정하지 않습니다. 이 경우 low-confidence
+hint와 함께 최신 스크린샷/OCR, 게임 내 언어, 폰트 범위, 중복 mod 우선순위 확인을 권고합니다.
+
+반복 메시지도 그 자체로 장애는 아닙니다. 예를 들어 여러 update에 대한 정상
+`applied successfully` 기록은 `repeatedMessages`에는 남지만 `patch_loop`로 분류하지 않습니다.
+실패·retry·invalid 같은 부정 신호가 함께 반복될 때만 loop 후보가 됩니다.
+
+### 응답 읽기
+
+주요 필드는 다음과 같습니다.
+
+| 필드 | 의미 |
+|---|---|
+| `reportVersion`, `capturedAt`, `focus`, `sessionId` | 보고서 계약, 수집 시각과 대상 |
+| `status` | 현재 및 마지막 launch/process 문맥 |
+| `logs.available`, `selectedPath`, `usedRotated` | 실제 읽은 로그와 회전 로그 사용 여부 |
+| `logs.text`, `logs.entries` | 제한된 원문과 구조화된 전체 line |
+| `observations.logSummary` | severity 개수, truncation, 3회 이상 반복 메시지 |
+| `observations.events` | warning/error/실패 신호 및 앞뒤 문맥 |
+| `observations.hints` | 장애 분류, confidence, evidence, summary, recommendations |
+| `errors` | 일부 수집 단계만 실패했을 때의 상세 오류 |
+| `limitations` | 로그만으로 확정할 수 없는 화면 기반 증상 |
+
+기본 제한은 tail 2,000줄/2MB이며 `tail_lines`는 1-10,000, `max_bytes`는
+1,024-20,000,000, `context_lines`는 0-10, `max_events`는 1-500 범위입니다. 원문에는
+로컬 경로, 하드웨어/드라이버 정보가 포함될 수 있습니다. MCP는 외부로 업로드하지 않지만,
+보고서를 제3자에게 공유할 때는 `logs.text`, `logs.entries`, 경로를 검토하십시오.
+
+분류명과 상위 응답 구조는 [RyuBing MCP](https://github.com/Leuconoe/ryubing-mcp)의
+`ryubing_get_diagnostics`와 맞췄습니다. 두 서버를 함께 쓰는 QA 도구는 같은 네 focus를 사용할 수
+있고, Eden은 원문 주변 문맥과 종료 후 launch 정보를 추가로 제공합니다.
 
 ## 포터블 설정
 

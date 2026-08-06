@@ -9,6 +9,7 @@ import tempfile
 import threading
 import time
 from contextlib import suppress
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -26,7 +27,7 @@ from .errors import (
     EdenWindowError,
 )
 from .keys import normalize_key
-from .logs import read_log_tail, resolve_log_path
+from .logs import build_game_diagnostic, read_log_tail, resolve_log_path
 
 
 class EdenController:
@@ -40,6 +41,12 @@ class EdenController:
         self._base_path: Path | None = None
         self._update_path: Path | None = None
         self._last_screen_size: tuple[int, int] | None = None
+        self._last_launch_at: str | None = None
+        self._last_base_path: Path | None = None
+        self._last_update_path: Path | None = None
+        self._last_pid: int | None = None
+        self._last_return_code: int | None = None
+        self._last_start_error: str | None = None
         self._lock = threading.RLock()
 
     @property
@@ -64,6 +71,13 @@ class EdenController:
             if self.is_running:
                 self.stop()
 
+            self._last_launch_at = datetime.now(UTC).isoformat()
+            self._last_base_path = base
+            self._last_update_path = update
+            self._last_pid = None
+            self._last_return_code = None
+            self._last_start_error = None
+
             port = reserve_loopback_port()
             token = secrets.token_urlsafe(32)
             control = ControlClient(port=port, token=token, timeout_s=config.request_timeout_s)
@@ -85,7 +99,9 @@ class EdenController:
                     stderr=subprocess.DEVNULL,
                 )
             except OSError as exc:
+                self._last_start_error = f"{type(exc).__name__}: {exc}"
                 raise EdenMcpError(f"Failed to start Eden at {executable}: {exc}") from exc
+            self._last_pid = self._process.pid
             self._base_path = base
             self._update_path = update
             self._control = None
@@ -135,7 +151,8 @@ class EdenController:
                         "No Eden control endpoint was detected and the desktop fallback is "
                         "currently Windows-only."
                     )
-            except Exception:
+            except Exception as exc:
+                self._last_start_error = f"{type(exc).__name__}: {exc}"
                 self.stop()
                 raise
 
@@ -171,6 +188,8 @@ class EdenController:
 
             pid = process.pid
             return_code = process.returncode
+            self._last_pid = pid
+            self._last_return_code = return_code
             self._process = None
             self._desktop = None
             self._control = None
@@ -178,6 +197,41 @@ class EdenController:
             self._update_path = None
             self._last_screen_size = None
             return {"stopped": True, "pid": pid, "return_code": return_code}
+
+    def diagnostic_status(self) -> dict[str, Any]:
+        """Return current status plus the most recent launch context after process cleanup."""
+        with self._lock:
+            try:
+                current = self.status()
+            except (OSError, TimeoutError, EdenControlProtocolError) as exc:
+                current = {
+                    "running": self.is_running,
+                    "pid": self._process.pid if self._process is not None else None,
+                    "backend": (
+                        "eden-control"
+                        if self._control is not None
+                        else "windows-desktop"
+                        if self._desktop is not None
+                        else None
+                    ),
+                    "base_path": str(self._base_path) if self._base_path else None,
+                    "update_path": str(self._update_path) if self._update_path else None,
+                    "capabilities": self._capabilities(),
+                    "_collection_error": f"{type(exc).__name__}: {exc}",
+                }
+            process = self._process
+            return_code = process.poll() if process is not None else self._last_return_code
+            return {
+                **current,
+                "pid": current.get("pid") or self._last_pid,
+                "return_code": return_code,
+                "base_path": current.get("base_path")
+                or (str(self._last_base_path) if self._last_base_path else None),
+                "update_path": current.get("update_path")
+                or (str(self._last_update_path) if self._last_update_path else None),
+                "last_launch_at": self._last_launch_at,
+                "last_start_error": self._last_start_error,
+            }
 
     def status(self) -> dict[str, Any]:
         with self._lock:
@@ -422,6 +476,44 @@ class EdenController:
             contains=contains,
             max_bytes=max_bytes,
         ).as_dict()
+
+    def diagnose_game_issue(
+        self,
+        *,
+        focus: str = "all",
+        tail_lines: int = 2_000,
+        context_lines: int = 2,
+        max_events: int = 100,
+        max_bytes: int = 2_000_000,
+    ) -> dict[str, Any]:
+        errors: dict[str, str] = {}
+        control_log_path: Path | None = None
+        if self.is_running and self._control is not None:
+            try:
+                result = self._control.request("flush_logs")
+                if result.get("path"):
+                    control_log_path = Path(str(result["path"]))
+            except (OSError, TimeoutError, EdenControlProtocolError) as exc:
+                errors["logFlush"] = f"{type(exc).__name__}: {exc}"
+
+        status = self.diagnostic_status()
+        status_error = status.pop("_collection_error", None)
+        if status_error:
+            errors["status"] = str(status_error)
+        path = control_log_path or resolve_log_path(self.config.log_path, self.config.executable)
+        report = build_game_diagnostic(
+            path,
+            focus=focus,
+            tail_lines=tail_lines,
+            context_lines=context_lines,
+            max_events=max_events,
+            max_bytes=max_bytes,
+            status=status,
+        )
+        report_errors = report.setdefault("errors", {}) if errors else report.get("errors")
+        if errors and isinstance(report_errors, dict):
+            report_errors.update(errors)
+        return report
 
     def _wait_for_control(self, client: ControlClient, *, timeout_s: float) -> ControlClient | None:
         deadline = time.monotonic() + timeout_s
