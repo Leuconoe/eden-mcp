@@ -1,5 +1,9 @@
 from __future__ import annotations
 
+import base64
+import binascii
+import hashlib
+import json
 import os
 import re
 from collections import Counter, defaultdict
@@ -96,6 +100,133 @@ class ParsedLogLine:
         if context is not None:
             result["context"] = context
         return result
+
+
+def read_log_page(
+    path: Path,
+    *,
+    cursor: str | None = None,
+    limit: int = 200,
+    contains: str | None = None,
+    minimum_level: str = "trace",
+    max_bytes: int = 1_000_000,
+) -> dict[str, Any]:
+    """Read a bounded log page using an opaque byte cursor that survives normal appends."""
+    if limit < 1 or limit > 2_000:
+        raise ValueError("limit must be between 1 and 2000")
+    if max_bytes < 1_024 or max_bytes > 20_000_000:
+        raise ValueError("max_bytes must be between 1024 and 20000000")
+    normalized_level = minimum_level.casefold()
+    if normalized_level not in _SEVERITY_RANK:
+        raise ValueError(f"minimum_level must be one of: {', '.join(_LEVELS)}")
+    if not path.is_file():
+        raise FileNotFoundError(f"Eden log file was not found: {path}")
+
+    resolved = path.resolve(strict=True)
+    info = resolved.stat()
+    file_id = _log_file_id(resolved, info)
+    reset = False
+    reset_reason: str | None = None
+    if cursor is None:
+        start = max(0, info.st_size - max_bytes)
+        initial = True
+    else:
+        payload = _decode_log_cursor(cursor)
+        start = int(payload["offset"])
+        initial = False
+        if payload["file"] != file_id:
+            start = 0
+            reset = True
+            reset_reason = "log_rotated"
+        elif start > info.st_size:
+            start = 0
+            reset = True
+            reset_reason = "log_truncated"
+
+    with resolved.open("rb") as handle:
+        handle.seek(start)
+        raw = handle.read(max_bytes)
+    base_offset = start
+    if start > 0 and initial:
+        chunk_end = start + len(raw)
+        newline = raw.find(b"\n")
+        if newline < 0:
+            raw = b""
+            base_offset = chunk_end
+        else:
+            raw = raw[newline + 1 :]
+            base_offset = start + newline + 1
+
+    reached_end = base_offset + len(raw) >= info.st_size
+    if raw and not reached_end and not raw.endswith(b"\n"):
+        newline = raw.rfind(b"\n")
+        raw = raw[: newline + 1] if newline >= 0 else b""
+
+    records: list[tuple[int, ParsedLogLine]] = []
+    offset = base_offset
+    needle = contains.casefold() if contains else None
+    for index, encoded in enumerate(raw.splitlines(keepends=True), start=1):
+        offset += len(encoded)
+        text = encoded.rstrip(b"\r\n").decode("utf-8", errors="replace")
+        parsed = parse_log_line(text, index)
+        if _SEVERITY_RANK[parsed.level] < _SEVERITY_RANK[normalized_level]:
+            continue
+        if needle and needle not in text.casefold():
+            continue
+        records.append((offset, parsed))
+
+    selected = records[-limit:] if initial else records[:limit]
+    consumed_offset = (
+        base_offset + len(raw)
+        if initial or len(records) <= limit
+        else selected[-1][0]
+        if selected
+        else base_offset + len(raw)
+    )
+    entries = []
+    for entry_offset, parsed in selected:
+        entry = parsed.as_entry()
+        entry["cursor"] = _encode_log_cursor(file_id, entry_offset)
+        entries.append(entry)
+    return {
+        "path": str(resolved),
+        "entries": entries,
+        "returned_lines": len(entries),
+        "text": "\n".join(item["raw"] for item in entries),
+        "next_cursor": _encode_log_cursor(file_id, consumed_offset),
+        "truncated": initial and (start > 0 or len(records) > len(selected)),
+        "cursor_reset": reset,
+        "cursor_reset_reason": reset_reason,
+    }
+
+
+def _log_file_id(path: Path, info: os.stat_result) -> str:
+    identity = f"{str(path).casefold()}\0{info.st_dev}\0{info.st_ino or info.st_ctime_ns}"
+    return hashlib.sha256(identity.encode("utf-8")).hexdigest()[:24]
+
+
+def _encode_log_cursor(file_id: str, offset: int) -> str:
+    payload = json.dumps(
+        {"v": 1, "file": file_id, "offset": offset}, separators=(",", ":")
+    ).encode("utf-8")
+    return base64.urlsafe_b64encode(payload).decode("ascii").rstrip("=")
+
+
+def _decode_log_cursor(cursor: str) -> dict[str, Any]:
+    try:
+        padded = cursor + "=" * (-len(cursor) % 4)
+        payload = json.loads(base64.urlsafe_b64decode(padded).decode("utf-8"))
+        if (
+            not isinstance(payload, dict)
+            or payload.get("v") != 1
+            or not isinstance(payload.get("file"), str)
+            or not isinstance(payload.get("offset"), int)
+            or payload["offset"] < 0
+        ):
+            raise ValueError
+        return payload
+    except (ValueError, UnicodeDecodeError, json.JSONDecodeError, binascii.Error) as exc:
+        raise ValueError("cursor is not a valid Eden opaque log cursor") from exc
 
 
 def candidate_log_paths(executable: Path | None = None) -> list[Path]:

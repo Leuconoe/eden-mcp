@@ -363,12 +363,18 @@ def capture_sequence(
 def get_logs(
     tail_lines: int = 200,
     contains: str | None = None,
+    cursor: str | None = None,
+    minimum_level: Literal[
+        "trace", "debug", "info", "notice", "warning", "error", "critical", "unknown"
+    ] = "trace",
     max_bytes: int = 1_000_000,
     session_id: str | None = None,
 ) -> dict[str, object]:
     return _controller(session_id).get_logs(
         tail_lines=tail_lines,
         contains=contains,
+        cursor=cursor,
+        minimum_level=minimum_level,
         max_bytes=max_bytes,
     )
 
@@ -409,6 +415,38 @@ def diagnose_game_issue(
         else None
     }
     return report
+
+
+@mcp.tool(
+    name="eden_export_diagnostics",
+    description=(
+        "Export a bounded, path-redacted ZIP containing a diagnostic report, structured log "
+        "entries, manifest hashes, and an optional screenshot. Keys, firmware, game content, "
+        "patches, saves, configuration, environment variables, and tokens are excluded."
+    ),
+    annotations=ToolAnnotations(title="Export Eden Diagnostics"),
+)
+def export_diagnostics(
+    focus: Literal[
+        "all", "game_load_failure", "patch_loop", "video_loop", "patch_not_applied"
+    ] = "all",
+    tail_lines: int = 2_000,
+    context_lines: int = 2,
+    max_events: int = 100,
+    max_bytes: int = 2_000_000,
+    include_screenshot: bool = False,
+    redact_paths: bool = True,
+    session_id: str | None = None,
+) -> dict[str, object]:
+    return _controller(session_id).export_diagnostics(
+        focus=focus,
+        tail_lines=tail_lines,
+        context_lines=context_lines,
+        max_events=max_events,
+        max_bytes=max_bytes,
+        include_screenshot=include_screenshot,
+        redact_paths=redact_paths,
+    )
 
 
 def main() -> None:

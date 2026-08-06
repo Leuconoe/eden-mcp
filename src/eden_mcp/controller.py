@@ -15,6 +15,7 @@ from typing import Any
 
 from PIL import Image
 
+from .bundle import write_evidence_bundle
 from .buttons import normalize_button
 from .config import EdenConfig
 from .content import inspect_launch
@@ -29,7 +30,7 @@ from .errors import (
 )
 from .keys import normalize_key
 from .launch import LAUNCH_TARGETS, TERMINAL_PHASES, LaunchState
-from .logs import build_game_diagnostic, read_log_tail, resolve_log_path
+from .logs import build_game_diagnostic, read_log_page, resolve_log_path
 from .visual import analyze_frame_sequence, frame_difference, frame_metadata
 
 
@@ -875,6 +876,8 @@ class EdenController:
         *,
         tail_lines: int = 200,
         contains: str | None = None,
+        cursor: str | None = None,
+        minimum_level: str = "trace",
         max_bytes: int = 1_000_000,
     ) -> dict[str, Any]:
         control_log_path: Path | None = None
@@ -884,12 +887,14 @@ class EdenController:
                 control_log_path = Path(str(result["path"]))
         executable = self.config.executable
         path = control_log_path or resolve_log_path(self.config.log_path, executable)
-        return read_log_tail(
+        return read_log_page(
             path,
-            tail_lines=tail_lines,
+            cursor=cursor,
+            limit=tail_lines,
             contains=contains,
+            minimum_level=minimum_level,
             max_bytes=max_bytes,
-        ).as_dict()
+        )
 
     def diagnose_game_issue(
         self,
@@ -928,6 +933,50 @@ class EdenController:
         if errors and isinstance(report_errors, dict):
             report_errors.update(errors)
         return report
+
+    def export_diagnostics(
+        self,
+        *,
+        focus: str = "all",
+        tail_lines: int = 2_000,
+        context_lines: int = 2,
+        max_events: int = 100,
+        max_bytes: int = 2_000_000,
+        include_screenshot: bool = False,
+        redact_paths: bool = True,
+    ) -> dict[str, Any]:
+        with self._lock:
+            report = self.diagnose_game_issue(
+                focus=focus,
+                tail_lines=tail_lines,
+                context_lines=context_lines,
+                max_events=max_events,
+                max_bytes=max_bytes,
+            )
+            screenshot: bytes | None = None
+            screenshot_error: str | None = None
+            if include_screenshot:
+                try:
+                    screenshot, _ = self.screenshot()
+                except Exception as exc:
+                    screenshot_error = f"{type(exc).__name__}: {exc}"
+                    report.setdefault("errors", {})["screenshot"] = screenshot_error
+            root = (
+                self.config.executable.expanduser().resolve(strict=False).parent
+                if self.config.executable is not None
+                else self.config.portable_root
+                or Path.cwd().resolve(strict=False)
+            )
+            result = write_evidence_bundle(
+                root / ".eden-mcp" / "diagnostics",
+                report,
+                screenshot=screenshot,
+                redact_paths=redact_paths,
+            )
+            result["screenshot_included"] = screenshot is not None
+            if screenshot_error:
+                result["screenshot_error"] = screenshot_error
+            return result
 
     def _wait_for_control(self, client: ControlClient, *, timeout_s: float) -> ControlClient | None:
         deadline = time.monotonic() + timeout_s
