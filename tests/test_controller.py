@@ -92,6 +92,9 @@ def test_portable_layout_is_the_environment_free_default(
     assert config.profile_template == (tmp_path / "user").resolve()
     assert config.session_root == (tmp_path / "sessions").resolve()
     assert config.require_control is True
+    assert config.session_retention_keep_latest == 3
+    assert config.session_retention_days == 7
+    assert config.auto_prune_sessions is True
 
 
 def test_portable_toml_paths_and_environment_override(
@@ -105,6 +108,9 @@ def test_portable_toml_paths_and_environment_override(
         'profile_template = "profile"\n'
         'session_root = "state/sessions"\n'
         'allowed_game_dirs = ["games"]\n'
+        "session_retention_keep_latest = 5\n"
+        "session_retention_days = 14\n"
+        "auto_prune_sessions = false\n"
         "require_control = false\n",
         encoding="utf-8",
     )
@@ -122,6 +128,9 @@ def test_portable_toml_paths_and_environment_override(
     assert config.session_root == root / "state" / "sessions"
     assert config.allowed_game_dirs == (root / "games",)
     assert config.require_control is False
+    assert config.session_retention_keep_latest == 5
+    assert config.session_retention_days == 14
+    assert config.auto_prune_sessions is False
 
 
 def test_invalid_portable_toml_value_is_actionable(

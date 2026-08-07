@@ -13,6 +13,9 @@ allowed_game_dirs = []
 require_control = true
 session_min_free_mb = 512
 max_sessions = 4
+session_retention_keep_latest = 3
+session_retention_days = 7
+auto_prune_sessions = true
 
 startup_timeout = 20.0
 control_timeout = 3.0
