@@ -133,6 +133,25 @@ def test_portable_toml_paths_and_environment_override(
     assert config.auto_prune_sessions is False
 
 
+def test_effective_profile_root_uses_external_default_profile_when_portable_user_is_missing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    executable = tmp_path / "bundle" / "eden.exe"
+    executable.parent.mkdir()
+    executable.write_bytes(b"eden")
+    roaming = tmp_path / "roaming" / "eden"
+    roaming.mkdir(parents=True)
+    monkeypatch.setenv("EDEN_USER_DIR", str(roaming))
+
+    config = EdenConfig(
+        executable=executable,
+        profile_template=tmp_path / "bundle" / "missing-user",
+    )
+
+    assert config.effective_profile_root(executable) == roaming.resolve()
+    assert EdenController(config)._configured_load_root() == roaming.resolve() / "load"
+
+
 def test_invalid_portable_toml_value_is_actionable(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

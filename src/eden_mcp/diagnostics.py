@@ -59,9 +59,20 @@ def environment_report(config: EdenConfig, *, probe_control: bool = False) -> di
     try:
         template = config.resolve_profile_template()
     except Exception as exc:
-        check("profile_template", "error", str(exc))
+        fallback = config.effective_profile_root(executable)
+        if fallback is not None and fallback.is_dir():
+            template = fallback
+            check(
+                "profile_template",
+                "warning",
+                "Managed profile template is unavailable; using the existing "
+                f"effective Eden profile {fallback} for read-only checks: {exc}",
+            )
+        else:
+            check("profile_template", "error", str(exc))
     else:
         check("profile_template", "ok", str(template))
+    if template is not None:
         config_file = template / "config" / "qt-config.ini"
         check(
             "profile_config",
@@ -81,6 +92,22 @@ def environment_report(config: EdenConfig, *, probe_control: bool = False) -> di
             "profile_nand",
             "ok" if nand.is_dir() else "warning",
             str(nand) if nand.is_dir() else "No NAND directory detected; firmware may be missing",
+        )
+
+    effective_profile = config.effective_profile_root(executable)
+    if effective_profile is None:
+        check(
+            "effective_profile",
+            "warning",
+            "Eden's effective profile could not be resolved before launch",
+        )
+    else:
+        check(
+            "effective_profile",
+            "ok" if effective_profile.is_dir() else "warning",
+            str(effective_profile)
+            if effective_profile.is_dir()
+            else f"Effective Eden profile is not present yet: {effective_profile}",
         )
 
     for root in config.allowed_game_dirs:
@@ -149,10 +176,40 @@ def environment_report(config: EdenConfig, *, probe_control: bool = False) -> di
 
 
 def _probe_control(config: EdenConfig, executable: Path) -> dict[str, Any]:
+    """Probe twice at most so a transient Eden startup race is visible but recoverable."""
+    attempts: list[dict[str, Any]] = []
+    final: dict[str, Any] = {}
+    for attempt in range(1, 3):
+        final = _probe_control_once(config, executable)
+        attempts.append(
+            {
+                "attempt": attempt,
+                "available": final.get("available", False),
+                "detail": final.get("detail"),
+                "protocol": final.get("protocol"),
+                "return_code": final.get("return_code"),
+            }
+        )
+        if final.get("available"):
+            break
+        if attempt < 2:
+            time.sleep(0.25)
+    final["attempts"] = attempts
+    if len(attempts) > 1 and attempts[0].get("available") is False:
+        final["retry_used"] = True
+        final["first_attempt"] = attempts[0]
+    return final
+
+
+def _probe_control_once(config: EdenConfig, executable: Path) -> dict[str, Any]:
     port = reserve_loopback_port()
     token = secrets.token_urlsafe(32)
     client = ControlClient(port=port, token=token, timeout_s=config.request_timeout_s)
-    environment = control_process_environment(port, token)
+    environment = control_process_environment(
+        port,
+        token,
+        profile_root=config.effective_profile_root(executable),
+    )
     process: subprocess.Popen[bytes] | None = None
     result: dict[str, Any] = {"probed": True, "available": False}
     try:

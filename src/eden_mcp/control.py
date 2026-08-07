@@ -5,6 +5,7 @@ import os
 import socket
 import uuid
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 from .errors import EdenControlProtocolError
@@ -33,7 +34,9 @@ MCP_CONFIG_ENV_NAMES = frozenset(
 )
 
 
-def control_process_environment(port: int, token: str) -> dict[str, str]:
+def control_process_environment(
+    port: int, token: str, *, profile_root: Path | None = None
+) -> dict[str, str]:
     """Build an Eden child environment without forwarding MCP-only configuration."""
     environment = os.environ.copy()
     blocked = {name.casefold() for name in MCP_CONFIG_ENV_NAMES}
@@ -42,6 +45,10 @@ def control_process_environment(port: int, token: str) -> dict[str, str]:
     }
     environment["EDEN_MCP_PORT"] = str(port)
     environment["EDEN_MCP_TOKEN"] = token
+    if profile_root is not None:
+        # Keep managed sessions from falling back to an operator's roaming
+        # profile when EDEN_USER_DIR was injected into the MCP host.
+        environment["EDEN_USER_DIR"] = str(profile_root)
     return environment
 
 

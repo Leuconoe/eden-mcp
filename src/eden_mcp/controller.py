@@ -93,8 +93,9 @@ class EdenController:
                 update,
                 application_id=application_id,
                 expect_patch=expect_patch,
-                load_root=executable.parent / "user" / "load",
+                load_root=self._configured_load_root(config),
             )
+            self._add_profile_context(self._last_preflight, config)
             if self._last_preflight["overall"] == "error":
                 errors = "; ".join(
                     f"{item['name']}: {item['detail']}"
@@ -120,7 +121,11 @@ class EdenController:
             port = reserve_loopback_port()
             token = secrets.token_urlsafe(32)
             control = ControlClient(port=port, token=token, timeout_s=config.request_timeout_s)
-            environment = control_process_environment(port, token)
+            environment = control_process_environment(
+                port,
+                token,
+                profile_root=self._effective_profile_root(config),
+            )
 
             arguments = [str(executable)]
             if fullscreen:
@@ -285,6 +290,12 @@ class EdenController:
                 ),
                 "base_path": str(self._base_path) if self._base_path else None,
                 "update_path": str(self._update_path) if self._update_path else None,
+                "effective_profile_root": str(self._effective_profile_root())
+                if self._effective_profile_root() is not None
+                else None,
+                "effective_load_root": str(self._configured_load_root())
+                if self._configured_load_root() is not None
+                else None,
                 "capabilities": self._capabilities(),
             }
             if self._launch is not None:
@@ -346,7 +357,7 @@ class EdenController:
             base = self._game_file(base_path, "base game")
             update = self._game_file(update_path, "update") if update_path else None
             patch = Path(patch_path) if patch_path else None
-            return inspect_launch(
+            result = inspect_launch(
                 base,
                 update,
                 application_id=application_id,
@@ -354,6 +365,8 @@ class EdenController:
                 expect_patch=expect_patch,
                 load_root=self._configured_load_root(),
             )
+            self._add_profile_context(result)
+            return result
 
     def press_key(
         self,
@@ -1277,13 +1290,26 @@ class EdenController:
             )
         return path
 
-    def _configured_load_root(self) -> Path | None:
-        if self.config.executable is not None:
-            executable = self.config.executable.expanduser().resolve(strict=False)
-            return executable.parent / "user" / "load"
-        if self.config.profile_template is not None:
-            return self.config.profile_template.expanduser().resolve(strict=False) / "load"
-        return None
+    def _effective_profile_root(self, config: EdenConfig | None = None) -> Path | None:
+        selected = config or self.config
+        executable = (
+            selected.executable.expanduser().resolve(strict=False)
+            if selected.executable is not None
+            else None
+        )
+        return selected.effective_profile_root(executable)
+
+    def _configured_load_root(self, config: EdenConfig | None = None) -> Path | None:
+        profile = self._effective_profile_root(config)
+        return profile / "load" if profile is not None else None
+
+    def _add_profile_context(
+        self, result: dict[str, Any], config: EdenConfig | None = None
+    ) -> None:
+        profile = self._effective_profile_root(config)
+        load_root = self._configured_load_root(config)
+        result["effective_profile_root"] = str(profile) if profile is not None else None
+        result["effective_load_root"] = str(load_root) if load_root is not None else None
 
     @staticmethod
     def _output_path(value: str | os.PathLike[str]) -> Path:

@@ -188,7 +188,10 @@ class EdenConfig:
     executable: Path | None = None
     log_path: Path | None = None
     startup_timeout_s: float = 20.0
-    control_timeout_s: float = 3.0
+    # Eden can start its authenticated control endpoint before the title has
+    # finished initializing.  Three seconds made a healthy managed launch
+    # look like an unpatched binary on slower profiles.
+    control_timeout_s: float = 20.0
     request_timeout_s: float = 30.0
     update_timeout_s: float = 600.0
     allowed_game_dirs: tuple[Path, ...] = ()
@@ -233,7 +236,7 @@ class EdenConfig:
                 "EDEN_STARTUP_TIMEOUT", settings.get("startup_timeout", 20.0)
             ),
             control_timeout_s=_float_env(
-                "EDEN_CONTROL_TIMEOUT", settings.get("control_timeout", 3.0)
+                "EDEN_CONTROL_TIMEOUT", settings.get("control_timeout", 20.0)
             ),
             request_timeout_s=_float_env(
                 "EDEN_REQUEST_TIMEOUT", settings.get("request_timeout", 30.0)
@@ -283,6 +286,38 @@ class EdenConfig:
         if executable is None:
             return self
         return replace(self, executable=Path(executable).expanduser())
+
+    def effective_profile_root(
+        self, executable: Path | None = None
+    ) -> Path | None:
+        """Resolve the profile Eden will consume for read-only preflight.
+
+        Managed sessions copy ``user`` next to their private executable, while
+        a default non-portable Eden commonly falls back to ``%APPDATA%\\eden``.
+        Looking only beside the configured executable can therefore validate a
+        different load tree than the process actually uses.
+        """
+        selected_executable = executable
+        if selected_executable is None and self.executable is not None:
+            selected_executable = self.executable.expanduser().resolve(strict=False)
+        if selected_executable is not None:
+            adjacent = selected_executable.parent / "user"
+            if adjacent.is_dir():
+                return adjacent.resolve(strict=False)
+
+        configured_user = os.getenv("EDEN_USER_DIR")
+        if configured_user and configured_user.strip():
+            return Path(configured_user).expanduser().resolve(strict=False)
+
+        if self.profile_template is not None:
+            template = self.profile_template.expanduser().resolve(strict=False)
+            if template.is_dir():
+                return template
+
+        data_root = os.getenv("APPDATA") if os.name == "nt" else os.getenv("XDG_DATA_HOME")
+        if data_root and data_root.strip():
+            return (Path(data_root).expanduser() / "eden").resolve(strict=False)
+        return None
 
     def resolve_executable(self) -> Path:
         if self.executable is None:

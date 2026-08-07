@@ -7,6 +7,7 @@ import os
 import re
 import shutil
 import threading
+import time
 import uuid
 from contextlib import suppress
 from datetime import UTC, datetime
@@ -139,13 +140,28 @@ class EdenSessionManager:
 
     def list(self) -> list[dict[str, Any]]:
         with self._lock:
-            return [
+            current = [
                 self._session_info("default", self.default),
                 *[
                     self._session_info(identifier, controller)
                     for identifier, controller in self._sessions.items()
                 ],
             ]
+            known = {str(item["session_id"]) for item in current}
+            root = self.config.session_root.expanduser().resolve(strict=False)
+            if root.is_dir():
+                for session_dir in sorted(root.iterdir(), key=lambda item: item.name.casefold()):
+                    if (
+                        session_dir.name in known
+                        or not session_dir.is_dir()
+                        or session_dir.is_symlink()
+                    ):
+                        continue
+                    manifest = read_session_manifest(session_dir)
+                    if manifest is None:
+                        continue
+                    current.append(self._persisted_session_info(session_dir, manifest))
+            return current
 
     def stage_patch(
         self,
@@ -225,6 +241,8 @@ class EdenSessionManager:
                     "recognized_components": duplicate.get(
                         "recognized_components", inspection.get("recognized_components", [])
                     ),
+                    "active_patch_count": self._active_patch_count(title_root),
+                    "restart_required": False,
                     "warnings": [item for item in checks if item["status"] == "warning"],
                     "reused": True,
                 }
@@ -237,42 +255,58 @@ class EdenSessionManager:
                 raise ConfigurationError("Patch destination escaped the managed title directory")
             if destination.exists():
                 raise EdenMcpError(f"A staged patch with this label already exists: {identifier}")
+            if os.name == "nt":
+                longest_destination = max(
+                    (
+                        len(str(destination / item.relative_to(source)))
+                        for item in source.rglob("*")
+                    ),
+                    default=len(str(destination)),
+                )
+                if longest_destination > 240:
+                    raise EdenMcpError(
+                        "Patch destination path is too long for reliable Windows runtime access "
+                        f"({longest_destination} characters). Use a shorter session ID, patch "
+                        "label, or session_root."
+                    )
 
             title_root.mkdir(parents=True, exist_ok=True)
             temporary = title_root / f".staging-{uuid.uuid4().hex}"
             manifest_path = manifest_dir / f"{identifier}.json"
+            manifest_temporary = manifest_path.with_name(
+                f"{manifest_path.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp"
+            )
+            manifest = {
+                "manifest_version": 1,
+                "session_id": session_id,
+                "application_id": normalized_id,
+                "label": identifier,
+                "source": str(source),
+                "destination": str(destination),
+                "bytes": source_bytes,
+                "content_sha256": content_sha256,
+                "files": inspection["files"],
+                "recognized_components": inspection.get("recognized_components", []),
+                "created_at": datetime.now(UTC).isoformat(),
+            }
             try:
                 shutil.copytree(source, temporary)
-                temporary.rename(destination)
                 manifest_dir.mkdir(parents=True, exist_ok=True)
-                manifest_path.write_text(
-                    json.dumps(
-                        {
-                            "manifest_version": 1,
-                            "session_id": session_id,
-                            "application_id": normalized_id,
-                            "label": identifier,
-                            "source": str(source),
-                            "destination": str(destination),
-                            "bytes": source_bytes,
-                            "content_sha256": content_sha256,
-                            "files": inspection["files"],
-                            "recognized_components": inspection.get(
-                                "recognized_components", []
-                            ),
-                            "created_at": datetime.now(UTC).isoformat(),
-                        },
-                        ensure_ascii=False,
-                        indent=2,
-                    )
-                    + "\n",
+                manifest_temporary.write_text(
+                    json.dumps(manifest, ensure_ascii=False, indent=2) + "\n",
                     encoding="utf-8",
                 )
+                # Publish the manifest before the directory rename.  A crash
+                # after either publish step leaves a recoverable, verifiable
+                # record instead of an untracked patch tree.
+                manifest_temporary.replace(manifest_path)
+                self._rename_with_retry(temporary, destination)
             except Exception:
                 if temporary.exists() and temporary.parent == title_root:
                     shutil.rmtree(temporary)
                 if destination.exists() and destination.parent == title_root:
                     shutil.rmtree(destination)
+                manifest_temporary.unlink(missing_ok=True)
                 manifest_path.unlink(missing_ok=True)
                 raise
 
@@ -286,6 +320,8 @@ class EdenSessionManager:
                 "bytes": source_bytes,
                 "content_sha256": content_sha256,
                 "recognized_components": inspection.get("recognized_components", []),
+                "active_patch_count": self._active_patch_count(title_root),
+                "restart_required": False,
                 "warnings": [item for item in checks if item["status"] == "warning"],
                 "reused": False,
             }
@@ -406,6 +442,53 @@ class EdenSessionManager:
             ),
         }
 
+    @staticmethod
+    def _persisted_session_info(
+        session_dir: Path, manifest: dict[str, Any]
+    ) -> dict[str, Any]:
+        pid = manifest.get("pid")
+        running = _pid_alive(pid)
+        state = (
+            "running"
+            if running
+            else "stopped"
+            if manifest.get("state") == "stopped" or isinstance(pid, int)
+            else "idle"
+        )
+        manifest_dir = session_dir / ".eden-mcp" / "content-sets"
+        return {
+            "session_id": session_dir.name,
+            "kind": "managed",
+            "state": state,
+            "ownership": "persisted_unowned",
+            "pid": pid if running else None,
+            "session_dir": str(session_dir),
+            "profile_dir": str(session_dir / "user"),
+            "profile_protected": bool(manifest.get("protected")),
+            "staged_patch_count": (
+                sum(1 for _ in manifest_dir.glob("*.json"))
+                if manifest_dir.is_dir()
+                else 0
+            ),
+            "created_at": manifest.get("created_at"),
+            "updated_at": manifest.get("updated_at"),
+            "last_error": (
+                "Persisted session process is no longer running"
+                if manifest.get("state") == "running" and not running
+                else None
+            ),
+        }
+
+    @staticmethod
+    def _active_patch_count(title_root: Path) -> int:
+        if not title_root.is_dir():
+            return 0
+        return sum(
+            1
+            for item in title_root.iterdir()
+            if item.is_dir() and not item.is_symlink() and not item.name.startswith(".")
+        )
+
     def _auto_cleanup(self) -> dict[str, Any]:
         if not self.config.auto_prune_sessions:
             return {
@@ -487,8 +570,8 @@ class EdenSessionManager:
                     digest.update(chunk)
         return digest.hexdigest()
 
-    @staticmethod
     def _find_duplicate_patch(
+        self,
         manifest_dir: Path,
         title_root: Path,
         application_id: str,
@@ -510,12 +593,34 @@ class EdenSessionManager:
                 or not destination.is_dir()
             ):
                 continue
+            try:
+                if self._tree_fingerprint(destination) != content_sha256:
+                    continue
+            except OSError:
+                continue
             return {
                 **manifest,
                 "destination": str(destination),
                 "manifest_path": str(manifest_path),
             }
         return None
+
+    @staticmethod
+    def _rename_with_retry(source: Path, destination: Path) -> None:
+        last_error: OSError | None = None
+        for attempt in range(4):
+            try:
+                source.rename(destination)
+                return
+            except OSError as exc:
+                last_error = exc
+                if os.name != "nt" or attempt == 3:
+                    raise
+                # Eden or an antivirus/indexer can briefly retain a handle on
+                # a newly copied directory. Keep the retry bounded and local.
+                time.sleep(0.1 * (attempt + 1))
+        if last_error is not None:
+            raise last_error
 
     @staticmethod
     def _directory_size(path: Path) -> int:
@@ -527,3 +632,15 @@ class EdenSessionManager:
         except OSError as exc:
             raise EdenMcpError(f"Could not inspect Eden profile template {path}: {exc}") from exc
         return total
+
+
+def _pid_alive(value: object) -> bool:
+    if not isinstance(value, int) or value <= 0:
+        return False
+    try:
+        os.kill(value, 0)
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return True

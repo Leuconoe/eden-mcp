@@ -246,6 +246,12 @@ metadata가 없는 경우와 흔한 `romfs`/`exefs`/`cheats` marker가 없는 �
 암호화 content 내부 metadata를 복호화하지 않으므로 최종 판정은 Eden loader 로그와 함께
 확인해야 합니다.
 
+결과에는 Eden이 실제로 사용할 것으로 추정한 `effective_profile_root`와
+`effective_load_root`도 포함됩니다. 관리 세션은 세션 옆의 `user/`를 우선하고, 기본
+비포터블 실행은 `EDEN_USER_DIR` 또는 Windows의 `%APPDATA%\eden` fallback을 사용합니다.
+따라서 `expect_patch=true`가 실행 파일 옆의 존재하지 않는 `user/load`를 잘못 검사하는
+문제를 피할 수 있습니다.
+
 ### Base + update
 
 ```text
@@ -286,6 +292,15 @@ eden_stage_patch(
 루트는 거부됩니다. 내용이 다른 기존 patch는 덮어쓰지 않으므로 비교할 버전마다 새 label을
 사용하십시오.
 
+패치 매니페스트는 디렉터리 publish 전에 원자적으로 기록됩니다. MCP가 중단되어도 다음
+호출에서 존재하지 않는 대상은 재사용하지 않고, 대상 트리가 변조된 경우에도 저장된
+SHA-256만 믿고 재사용하지 않습니다. Windows에서 목적지 경로가 너무 길면 복사 전에
+짧은 session ID/label 또는 더 짧은 `session_root`를 사용하라는 오류를 반환하며, 일시적인
+rename 공유 위반은 제한된 횟수로 재시도합니다.
+응답에는 `active_patch_count`와 `restart_required`도 포함되어 static injection과 실제
+런타임 적용을 구분할 수 있습니다. 관리 세션은 정지 상태에서만 stage되므로 반환된 patch는
+다음 시작에 적용되며, 이미 실행 중인 타이틀에 hot-reload되었다고 간주하지 않습니다.
+
 ### 병렬 독립 세션
 
 1. `eden_create_session`을 필요한 수만큼 호출합니다.
@@ -309,10 +324,16 @@ load, dump, TAS, screenshot 경로를 세션 내부로 다시 씁니다. save, u
 `dry_run=false`일 때만 수행됩니다.
 
 자동/수동 보존 정리는 유효한 `.eden-mcp-session.json` 소유권 매니페스트가 있고 상태가
-`stopped`이며 PID가 살아 있지 않은 프로필만 삭제합니다. 실행 중인 세션, 보호 세션, 생성
-도중 상태가 불명확한 세션, 매니페스트가 없는 이전 버전 폴더는 건드리지 않습니다. 따라서
+`stopped`이거나, 비정상 종료로 `running`으로 남았지만 PID가 더 이상 존재하지 않는
+프로필만 삭제합니다. 실행 중인 세션, 보호 세션, 생성 도중 상태가 불명확한 세션, 매니페스트가
+없는 이전 버전 폴더는 건드리지 않습니다. 따라서
 기존 설치를 처음 업그레이드했을 때 오래된 폴더가 자동 삭제되지는 않으며, 필요하면 사용자가
 내용을 확인한 후 별도로 정리해야 합니다.
+
+`eden_list_sessions`는 현재 MCP 프로세스가 소유한 세션뿐 아니라 유효한 매니페스트가 남은
+이전 프로세스의 세션도 `ownership="persisted_unowned"`로 읽기 전용 표시합니다. 다른 MCP
+프로세스가 살아 있는 세션에는 attach/stop하지 않으며, 실제 정리는 먼저 storage dry-run으로
+확인해야 합니다.
 
 자동 정리를 끄려면 `auto_prune_sessions=false`로 설정합니다. 이 경우에도 명시적인
 `eden_cleanup_sessions`는 사용할 수 있습니다. `session_retention_days=0`은 종료된 프로필을
@@ -480,7 +501,7 @@ session_retention_days = 7
 auto_prune_sessions = true
 
 startup_timeout = 20.0
-control_timeout = 3.0
+control_timeout = 20.0
 request_timeout = 30.0
 update_timeout = 600.0
 ```
@@ -509,6 +530,7 @@ allowed_game_dirs = ["D:/Games/Switch", "E:/TestTitles"]
 | `EDEN_PORTABLE_ROOT` | TOML 탐색 및 내장 기본값의 루트 | frozen executable 폴더 또는 CWD |
 | `EDEN_EXECUTABLE` | `eden.exe` 경로 | `eden.exe` |
 | `EDEN_LOG_PATH` | 명시적 로그 경로 | 자동 검색 |
+| `EDEN_USER_DIR` | 기본 Eden이 실제로 사용할 user/profile 경로 | `%APPDATA%\eden` fallback |
 | `EDEN_PROFILE_TEMPLATE` | 세션별로 복제할 포터블 프로필 | `user` |
 | `EDEN_SESSION_ROOT` | 관리 세션 상위 폴더 | `sessions` |
 | `EDEN_ALLOWED_GAME_DIRS` | Windows에서 `;`로 구분한 허용 게임 루트 | 제한 없음 |
@@ -519,7 +541,7 @@ allowed_game_dirs = ["D:/Games/Switch", "E:/TestTitles"]
 | `EDEN_AUTO_PRUNE_SESSIONS` | 생성 전·종료 후 안전한 자동 정리 실행 | `true` |
 | `EDEN_REQUIRE_CONTROL` | 미패치/비호환 Eden 거부 여부 | `true` |
 | `EDEN_STARTUP_TIMEOUT` | 창 및 game-ready 대기 시간(초) | `20` |
-| `EDEN_CONTROL_TIMEOUT` | endpoint 탐지 시간(초) | `3` |
+| `EDEN_CONTROL_TIMEOUT` | endpoint 탐지 시간(초) | `20` |
 | `EDEN_REQUEST_TIMEOUT` | 일반 endpoint 요청 시간(초) | `30` |
 | `EDEN_UPDATE_TIMEOUT` | update 설치/실행 시간(초) | `600` |
 
@@ -537,8 +559,10 @@ TOML에서 알 수 없는 설정명이나 잘못된 타입을 사용하면 오�
 - 허용 게임 루트
 - session root 쓰기 가능 여부와 남은 공간
 
-`probe_control=true`는 별도의 진단 Eden 프로세스 하나를 시작해 인증된 protocol 2 `ping`을
-보낸 뒤 종료합니다. MCP가 관리 중인 세션이 실행 중이면 이 active probe는 거부됩니다.
+`probe_control=true`는 별도의 진단 Eden 프로세스를 시작해 인증된 protocol 2 `ping`을
+보낸 뒤 종료합니다. 시작 직후 endpoint가 늦게 나타나는 경우를 위해 최대 2회까지 bounded
+retry하며, 각 시도의 `detail`/return code를 `control.attempts`에 남깁니다. MCP가 관리 중인
+세션이 실행 중이면 이 active probe는 거부됩니다.
 
 커스텀 포터블 설치의 정상 기준은 다음과 같습니다.
 
@@ -616,18 +640,11 @@ endpoint는 Qt frontend에만 추가되어 있으며 ordinary launch에서는 �
 
 ## 검증 상태
 
-현재 `develop` 구현은 다음 조건으로 검증됩니다. v0.4.0 안정 릴리즈에는 이 절의 신규 도구가
-아직 모두 포함되지 않았습니다.
-
-- Python 테스트 82개 통과
-- Ruff 검사 통과
-- MCP 도구 25개 및 capability resource schema 노출 확인
-- 실제 대기 게임의 base `0100071022110000`/update `0100071022110800` 정규화 검증
-- authenticated `eden-control` protocol 2 확인
-- 진단 프로세스 종료 코드 0 확인
-- 서로 다른 두 게임의 독립 병렬 세션 실행 확인
-- base+update 적용 및 title version 반영 확인
-- GitHub에서 재다운로드한 릴리즈 자산의 SHA-256 일치 확인
+현재 소스의 MCP 도구 등록 수는 27개이며, v0.4.0 안정 릴리즈 자산에는 이후 추가된 도구가
+모두 포함되지 않을 수 있습니다. Python 테스트/Ruff 및 실제 Eden 런타임 결과는 실행 환경과
+커스텀 control-enabled 바이너리의 조합에 따라 달라지므로, 릴리즈 전에 별도 검증 로그와
+커밋/바이너리 hash를 함께 기록해야 합니다. 이 문서는 검증하지 않은 테스트를 통과했다고
+주장하지 않습니다.
 
 ## 라이선스
 

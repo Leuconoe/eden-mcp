@@ -6,8 +6,8 @@ import pytest
 
 from eden_mcp.config import EdenConfig
 from eden_mcp.errors import EdenMcpError
-from eden_mcp.sessions import EdenSessionManager
 from eden_mcp.session_storage import new_session_manifest, write_session_manifest
+from eden_mcp.sessions import EdenSessionManager
 
 
 def _config(

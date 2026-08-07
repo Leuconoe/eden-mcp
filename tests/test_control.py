@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import socket
 import threading
+from pathlib import Path
 
 import pytest
 
@@ -56,6 +57,7 @@ def test_control_client_surfaces_remote_error() -> None:
 
 def test_child_environment_keeps_mcp_config_external(
     monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
 ) -> None:
     monkeypatch.setenv("EDEN_EXECUTABLE", "external-eden.exe")
     monkeypatch.setenv("EDEN_ALLOWED_GAME_DIRS", "external-games")
@@ -72,3 +74,11 @@ def test_child_environment_keeps_mcp_config_external(
     assert environment["UNRELATED_HOST_SETTING"] == "preserved"
     assert environment["EDEN_MCP_PORT"] == "49152"
     assert environment["EDEN_MCP_TOKEN"] == "one-time-token"
+
+    managed_profile = tmp_path / "managed-user"
+    managed = control_process_environment(
+        49153,
+        "managed-token",
+        profile_root=managed_profile,
+    )
+    assert managed["EDEN_USER_DIR"] == str(managed_profile)

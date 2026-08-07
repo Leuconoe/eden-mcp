@@ -122,7 +122,11 @@ def session_storage_report(
                     classification = "active"
                 elif protected:
                     classification = "protected"
-                elif manifest["state"] == "stopped":
+                elif manifest["state"] == "stopped" or (
+                    manifest["state"] == "running"
+                    and isinstance(manifest.get("pid"), int)
+                    and not _pid_alive(manifest.get("pid"))
+                ):
                     classification = "reclaimable"
                 else:
                     classification = "unconfirmed"
@@ -203,9 +207,15 @@ def remove_owned_session(session_dir: Path, root: Path) -> None:
     if resolved.parent != resolved_root:
         raise ConfigurationError("Refusing to remove a directory outside EDEN_SESSION_ROOT")
     manifest = read_session_manifest(resolved)
+    stale_running = bool(
+        manifest
+        and manifest.get("state") == "running"
+        and isinstance(manifest.get("pid"), int)
+        and not _pid_alive(manifest.get("pid"))
+    )
     if (
         manifest is None
-        or manifest["state"] != "stopped"
+        or (manifest["state"] != "stopped" and not stale_running)
         or manifest.get("protected")
         or _pid_alive(manifest.get("pid"))
     ):
