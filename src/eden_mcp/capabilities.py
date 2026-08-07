@@ -59,6 +59,9 @@ def eden_capabilities(
                 "managed": "available",
                 "isolatedProfile": "available",
                 "ownedProcessOnly": "available",
+                "inactiveRetention": "available",
+                "protectedProfiles": "available",
+                "storageInventory": "available",
             },
         },
         "tools": {
@@ -74,6 +77,8 @@ def eden_capabilities(
             "stagePatch": "eden_stage_patch",
             "runtimeMetrics": "eden_get_runtime_metrics",
             "compatibilityAdvisor": "eden_advise_compatibility",
+            "sessionStorage": "eden_get_session_storage",
+            "cleanupSessions": "eden_cleanup_sessions",
         },
         "limitations": [
             {

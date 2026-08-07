@@ -146,6 +146,8 @@ EDEN_CONFIG_FILE = "D:\\private-config\\eden-mcp.toml"
 | `eden_list_sessions` | 기본/관리 세션의 상태, PID 및 프로필 경로를 조회합니다. |
 | `eden_check_environment` | 실행 파일, 프로필, 저장 공간 및 endpoint 호환성을 검사합니다. |
 | `eden_stop_session` | 관리 세션을 종료하고 선택적으로 복제 프로필을 제거합니다. |
+| `eden_get_session_storage` | 세션 폴더별 소유권 분류와 사용 용량을 삭제 없이 조회합니다. |
+| `eden_cleanup_sessions` | 종료된 MCP 소유 세션에만 dry-run 우선 보존 정책을 적용합니다. |
 | `eden_stage_patch` | 정지된 관리 세션의 격리된 `user/load`에 patch를 원자적으로 복사합니다. |
 | `eden_status` | backend, 프로세스, 게임, 화면, readiness 및 capability를 반환합니다. |
 | `eden_get_capabilities` | 공통 capability contract 1.0을 세션별로 반환합니다. |
@@ -277,9 +279,12 @@ eden_stage_patch(
 ```
 
 대상은 `sessions/qa-ko/user/load/0100071022110000/korean-v1`입니다. 임시 폴더에 복사를
-끝낸 뒤 rename하며, 실패하면 그 시도가 만든 임시/대상만 롤백합니다. default 세션, 실행 중인
+끝낸 뒤 rename하며, 실패하면 그 시도가 만든 임시/대상만 롤백합니다. 같은 application ID와
+동일한 파일 트리 SHA-256이 이미 staging되어 있으면 기존 경로를 반환하고 `reused=true`로
+표시하므로 label만 달리해 같은 patch를 중복 복사하지 않습니다. default 세션, 실행 중인
 세션, source와 session 경로가 겹치는 경우, link/junction 탈출, key/NAND/firmware/save형
-루트는 거부됩니다. 기존 patch를 덮어쓰지 않으므로 비교할 버전마다 새 label을 사용하십시오.
+루트는 거부됩니다. 내용이 다른 기존 patch는 덮어쓰지 않으므로 비교할 버전마다 새 label을
+사용하십시오.
 
 ### 병렬 독립 세션
 
@@ -287,11 +292,32 @@ eden_stage_patch(
 2. 반환된 각 `session_id`로 `eden_start_game`을 호출합니다.
 3. 이후 status, input, screenshot, log 호출에도 같은 ID를 전달합니다.
 4. 종료 시 `eden_stop_session`을 호출합니다.
-5. 테스트 프로필을 폐기하려면 `remove_profile=true`를 명시합니다.
+5. 테스트 프로필을 즉시 폐기하려면 `remove_profile=true`를 명시합니다. 장기 보존할 실패
+   증거는 `protect_profile=true`로 종료합니다. 두 옵션은 동시에 사용할 수 없습니다.
 
 관리 세션은 실행 파일을 hardlink하거나 복사하고, `user/` 템플릿을 복제한 뒤 NAND, SDMC,
 load, dump, TAS, screenshot 경로를 세션 내부로 다시 씁니다. save, update, screenshot, log가
-세션별로 분리됩니다. 프로필은 진단을 위해 기본적으로 보존됩니다.
+세션별로 분리됩니다. 프로필은 진단을 위해 보존되지만 무제한 누적되지는 않습니다. 기본
+보존 정책은 최신 종료 세션 3개를 남기고, 7일보다 오래됐거나 개수 제한을 넘은 종료 세션을
+다음 세션 생성 전과 세션 종료 후 자동 정리합니다.
+
+### 세션 저장 공간과 중복 방지
+
+`eden_get_session_storage`는 `session_root` 바로 아래 폴더만 읽어 `active`, `reclaimable`,
+`protected`, `unconfirmed`, `legacy`로 분류하고 각 폴더의 byte 수를 반환합니다. 삭제 전에는
+`eden_cleanup_sessions(dry_run=true)`로 정확한 후보를 확인할 수 있으며, 실제 적용은
+`dry_run=false`일 때만 수행됩니다.
+
+자동/수동 보존 정리는 유효한 `.eden-mcp-session.json` 소유권 매니페스트가 있고 상태가
+`stopped`이며 PID가 살아 있지 않은 프로필만 삭제합니다. 실행 중인 세션, 보호 세션, 생성
+도중 상태가 불명확한 세션, 매니페스트가 없는 이전 버전 폴더는 건드리지 않습니다. 따라서
+기존 설치를 처음 업그레이드했을 때 오래된 폴더가 자동 삭제되지는 않으며, 필요하면 사용자가
+내용을 확인한 후 별도로 정리해야 합니다.
+
+자동 정리를 끄려면 `auto_prune_sessions=false`로 설정합니다. 이 경우에도 명시적인
+`eden_cleanup_sessions`는 사용할 수 있습니다. `session_retention_days=0`은 종료된 프로필을
+나이 기준으로 즉시 후보화하므로, 실패 증거를 남겨야 하는 테스트에는
+`protect_profile=true`를 사용하십시오.
 
 ## 플레이 실패 상세 진단
 
@@ -449,6 +475,9 @@ allowed_game_dirs = []
 require_control = true
 session_min_free_mb = 512
 max_sessions = 4
+session_retention_keep_latest = 3
+session_retention_days = 7
+auto_prune_sessions = true
 
 startup_timeout = 20.0
 control_timeout = 3.0
@@ -485,6 +514,9 @@ allowed_game_dirs = ["D:/Games/Switch", "E:/TestTitles"]
 | `EDEN_ALLOWED_GAME_DIRS` | Windows에서 `;`로 구분한 허용 게임 루트 | 제한 없음 |
 | `EDEN_MAX_SESSIONS` | 동시 관리 세션 제한, 최대 32 | `4` |
 | `EDEN_SESSION_MIN_FREE_MB` | 프로필 복제 후 유지할 여유 공간 | `512` |
+| `EDEN_SESSION_KEEP_LATEST` | 자동 정리에서 보존할 최신 종료 세션 수 | `3` |
+| `EDEN_SESSION_RETENTION_DAYS` | 이 일수보다 오래된 종료 세션 정리 | `7` |
+| `EDEN_AUTO_PRUNE_SESSIONS` | 생성 전·종료 후 안전한 자동 정리 실행 | `true` |
 | `EDEN_REQUIRE_CONTROL` | 미패치/비호환 Eden 거부 여부 | `true` |
 | `EDEN_STARTUP_TIMEOUT` | 창 및 game-ready 대기 시간(초) | `20` |
 | `EDEN_CONTROL_TIMEOUT` | endpoint 탐지 시간(초) | `3` |
@@ -531,6 +563,8 @@ control.return_code = 0
 - 세션 생성 실패 시 그 시도가 새로 만든 세션 폴더만 롤백합니다.
 - 세션 root와 profile template이 서로를 포함하면 재귀 복사를 막기 위해 거부합니다.
 - 세션 삭제는 canonical path가 설정된 session root 바로 아래인지 다시 확인합니다.
+- 자동 정리는 유효한 MCP 소유권 매니페스트, 종료 상태, 비활성 PID를 모두 재검증하며 보호,
+  legacy, 불명확 상태를 삭제하지 않습니다.
 - patch staging은 정지된 관리 세션에만 새 고유 destination을 만들며 기존 patch를 덮어쓰지
   않습니다.
 - artifact cleanup은 `.eden-mcp/diagnostics` 바로 아래의 생성 규칙 일치 항목만 삭제합니다.

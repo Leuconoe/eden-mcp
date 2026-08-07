@@ -21,6 +21,9 @@ PORTABLE_SETTING_NAMES = frozenset(
         "require_control",
         "session_min_free_mb",
         "max_sessions",
+        "session_retention_keep_latest",
+        "session_retention_days",
+        "auto_prune_sessions",
         "startup_timeout",
         "control_timeout",
         "request_timeout",
@@ -59,6 +62,22 @@ def _int_env(name: str, default: Any, *, maximum: int | None = None) -> int:
     if parsed <= 0 or (maximum is not None and parsed > maximum):
         suffix = f" and at most {maximum}" if maximum is not None else ""
         raise ConfigurationError(f"{name} must be greater than zero{suffix}")
+    return parsed
+
+
+def _nonnegative_int_env(name: str, default: Any, *, maximum: int | None = None) -> int:
+    value: Any = os.getenv(name)
+    if value is None or not value.strip():
+        value = default
+    if isinstance(value, bool):
+        raise ConfigurationError(f"{name} must be an integer, got {value!r}")
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError) as exc:
+        raise ConfigurationError(f"{name} must be an integer, got {value!r}") from exc
+    if parsed < 0 or (maximum is not None and parsed > maximum):
+        suffix = f" and at most {maximum}" if maximum is not None else ""
+        raise ConfigurationError(f"{name} must be non-negative{suffix}")
     return parsed
 
 
@@ -177,6 +196,9 @@ class EdenConfig:
     session_root: Path = Path("sessions")
     max_sessions: int = 4
     session_min_free_mb: int = 512
+    session_retention_keep_latest: int = 3
+    session_retention_days: int = 7
+    auto_prune_sessions: bool = True
     require_control: bool = False
     portable_root: Path | None = None
     config_file: Path | None = None
@@ -192,6 +214,9 @@ class EdenConfig:
             _path_list_env("EDEN_ALLOWED_GAME_DIRS", portable_root)
             if "EDEN_ALLOWED_GAME_DIRS" in os.environ
             else _setting_path_list(settings, portable_root)
+        )
+        max_sessions = _int_env(
+            "EDEN_MAX_SESSIONS", settings.get("max_sessions", 4), maximum=32
         )
         return cls(
             executable=(
@@ -229,11 +254,23 @@ class EdenConfig:
                 if session_root
                 else _setting_path(settings, "session_root", portable_root, "sessions")
             ),
-            max_sessions=_int_env(
-                "EDEN_MAX_SESSIONS", settings.get("max_sessions", 4), maximum=32
-            ),
+            max_sessions=max_sessions,
             session_min_free_mb=_int_env(
                 "EDEN_SESSION_MIN_FREE_MB", settings.get("session_min_free_mb", 512)
+            ),
+            session_retention_keep_latest=_nonnegative_int_env(
+                "EDEN_SESSION_KEEP_LATEST",
+                settings.get("session_retention_keep_latest", 3),
+                maximum=1_000,
+            ),
+            session_retention_days=_nonnegative_int_env(
+                "EDEN_SESSION_RETENTION_DAYS",
+                settings.get("session_retention_days", 7),
+                maximum=3_650,
+            ),
+            auto_prune_sessions=_bool_env(
+                "EDEN_AUTO_PRUNE_SESSIONS",
+                settings.get("auto_prune_sessions", True),
             ),
             require_control=_bool_env(
                 "EDEN_REQUIRE_CONTROL", settings.get("require_control", True)

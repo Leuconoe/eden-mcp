@@ -57,7 +57,7 @@ def start_game(
     selected = _controller(session_id)
     if session_id not in {None, "default"} and eden_path is not None:
         raise ValueError("eden_path cannot override a managed session's isolated executable")
-    return selected.start_game(
+    result = selected.start_game(
         base_path,
         update_path=update_path,
         eden_path=eden_path,
@@ -68,6 +68,8 @@ def start_game(
         application_id=application_id,
         expect_patch=expect_patch,
     )
+    session_manager.record_running(session_id)
+    return result
 
 
 @mcp.tool(
@@ -171,8 +173,50 @@ def check_environment(probe_control: bool = False) -> dict[str, object]:
     ),
     annotations=ToolAnnotations(title="Stop Managed Eden Session", destructiveHint=True),
 )
-def stop_session(session_id: str, remove_profile: bool = False) -> dict[str, object]:
-    return session_manager.stop(session_id, remove_profile=remove_profile)
+def stop_session(
+    session_id: str,
+    remove_profile: bool = False,
+    protect_profile: bool = False,
+) -> dict[str, object]:
+    return session_manager.stop(
+        session_id,
+        remove_profile=remove_profile,
+        protect_profile=protect_profile,
+    )
+
+
+@mcp.tool(
+    name="eden_get_session_storage",
+    description=(
+        "Inventory managed-session disk usage and classify active, reclaimable, protected, "
+        "unconfirmed, and legacy directories. This tool never deletes files."
+    ),
+    annotations=ToolAnnotations(
+        title="Get Eden Session Storage", readOnlyHint=True, idempotentHint=True
+    ),
+)
+def get_session_storage() -> dict[str, object]:
+    return session_manager.storage_report()
+
+
+@mcp.tool(
+    name="eden_cleanup_sessions",
+    description=(
+        "Apply retention only to valid, stopped, unprotected Eden MCP session profiles. "
+        "Defaults to dry-run and never removes active, protected, unconfirmed, or legacy paths."
+    ),
+    annotations=ToolAnnotations(title="Clean Eden Sessions", destructiveHint=True),
+)
+def cleanup_sessions(
+    keep_latest: int | None = None,
+    older_than_days: int | None = None,
+    dry_run: bool = True,
+) -> dict[str, object]:
+    return session_manager.cleanup_sessions(
+        keep_latest=keep_latest,
+        older_than_days=older_than_days,
+        dry_run=dry_run,
+    )
 
 
 @mcp.tool(
