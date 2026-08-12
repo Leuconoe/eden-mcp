@@ -142,13 +142,14 @@ EDEN_CONFIG_FILE = "D:\\private-config\\eden-mcp.toml"
 | `eden_wait_for_state` | 타임아웃된 기존 프로세스에서 control/game-ready 대기를 계속합니다. |
 | `eden_validate_launch` | base/update/title ID/fingerprint/patch layout을 읽기 전용으로 검사합니다. |
 | `eden_stop` | 이 MCP가 시작한 기본 Eden 프로세스를 종료합니다. |
-| `eden_create_session` | 포터블 프로필과 실행 파일을 복제한 독립 세션을 만듭니다. |
+| `eden_create_session` | 타이틀별 canonical 세션을 재사용하고, 없을 때만 기본 설정 프로필에서 복제합니다. |
 | `eden_list_sessions` | 기본/관리 세션의 상태, PID 및 프로필 경로를 조회합니다. |
 | `eden_check_environment` | 실행 파일, 프로필, 저장 공간 및 endpoint 호환성을 검사합니다. |
 | `eden_stop_session` | 관리 세션을 종료하고 선택적으로 복제 프로필을 제거합니다. |
 | `eden_get_session_storage` | 세션 폴더별 소유권 분류와 사용 용량을 삭제 없이 조회합니다. |
 | `eden_cleanup_sessions` | 종료된 MCP 소유 세션에만 dry-run 우선 보존 정책을 적용합니다. |
 | `eden_stage_patch` | 정지된 관리 세션의 격리된 `user/load`에 patch를 원자적으로 복사합니다. |
+| `eden_inject_title_key` | 정지된 관리 세션의 `title.keys`에 rights ID/title key 매핑을 원자적으로 주입합니다. |
 | `eden_status` | backend, 프로세스, 게임, 화면, readiness 및 capability를 반환합니다. |
 | `eden_get_capabilities` | 공통 capability contract 1.0을 세션별로 반환합니다. |
 | `eden_get_screen_size` | 터치와 스크린샷에 사용할 현재 좌표 공간을 반환합니다. |
@@ -289,8 +290,13 @@ eden_stage_patch(
 동일한 파일 트리 SHA-256이 이미 staging되어 있으면 기존 경로를 반환하고 `reused=true`로
 표시하므로 label만 달리해 같은 patch를 중복 복사하지 않습니다. default 세션, 실행 중인
 세션, source와 session 경로가 겹치는 경우, link/junction 탈출, key/NAND/firmware/save형
-루트는 거부됩니다. 내용이 다른 기존 patch는 덮어쓰지 않으므로 비교할 버전마다 새 label을
-사용하십시오.
+루트는 거부됩니다. `patch_path`는 `romfs`, `exefs`, `cheats` 중 하나 이상을 직접 포함하는
+상위 디렉터리여야 하며 `romfs` 자체를 넘기면 복사 전에 거부됩니다.
+
+기본적으로 타이틀당 서로 다른 활성 patch도 하나만 허용합니다. 기존 patch와 나란히 비교할
+특별한 사유가 있을 때만 `allow_multiple=true`와 비어 있지 않은 `reason`을 같이 전달합니다.
+기존 patch를 덮어쓰거나 암묵적으로 폐기하지 않으며, 동일 내용은 이 예외 없이도 기존 staging을
+재사용합니다.
 
 패치 매니페스트는 디렉터리 publish 전에 원자적으로 기록됩니다. MCP가 중단되어도 다음
 호출에서 존재하지 않는 대상은 재사용하지 않고, 대상 트리가 변조된 경우에도 저장된
@@ -301,20 +307,78 @@ rename 공유 위반은 제한된 횟수로 재시도합니다.
 런타임 적용을 구분할 수 있습니다. 관리 세션은 정지 상태에서만 stage되므로 반환된 patch는
 다음 시작에 적용되며, 이미 실행 중인 타이틀에 hot-reload되었다고 간주하지 않습니다.
 
-### 병렬 독립 세션
+### 격리 title key 주입
 
-1. `eden_create_session`을 필요한 수만큼 호출합니다.
-2. 반환된 각 `session_id`로 `eden_start_game`을 호출합니다.
-3. 이후 status, input, screenshot, log 호출에도 같은 ID를 전달합니다.
-4. 종료 시 `eden_stop_session`을 호출합니다.
-5. 테스트 프로필을 즉시 폐기하려면 `remove_profile=true`를 명시합니다. 장기 보존할 실패
-   증거는 `protect_profile=true`로 종료합니다. 두 옵션은 동시에 사용할 수 없습니다.
+자신이 합법적으로 확보한 ROM의 title key가 관리 세션에 없을 때, 128-bit rights ID와
+128-bit title key를 각각 32자리 hexadecimal 문자열로 전달할 수 있습니다.
 
-관리 세션은 실행 파일을 hardlink하거나 복사하고, `user/` 템플릿을 복제한 뒤 NAND, SDMC,
-load, dump, TAS, screenshot 경로를 세션 내부로 다시 씁니다. save, update, screenshot, log가
-세션별로 분리됩니다. 프로필은 진단을 위해 보존되지만 무제한 누적되지는 않습니다. 기본
-보존 정책은 최신 종료 세션 3개를 남기고, 7일보다 오래됐거나 개수 제한을 넘은 종료 세션을
-다음 세션 생성 전과 세션 종료 후 자동 정리합니다.
+```text
+eden_inject_title_key(
+  session_id="qa-ko",
+  rights_id="<32-hex-rights-id>",
+  title_key="<32-hex-title-key>"
+)
+```
+
+이 도구는 정지된 관리 세션의 `user/keys/title.keys`만 원자적으로 갱신합니다. ROM, profile
+template, `default` 프로필, `prod.keys`는 수정하지 않습니다. 같은 매핑은 파일을 다시 쓰지
+않으며, 같은 rights ID에 다른 키가 있으면 기본적으로 거부합니다. 기존 매핑을 의도적으로
+교체할 때만 `overwrite_existing=true`를 사용하십시오.
+
+응답에는 title key 원문이나 digest가 포함되지 않습니다. 다만 title key는 MCP 도구의 입력
+인자이므로 호출 기록을 보존하는 클라이언트에서는 민감한 값으로 취급해야 합니다. 현재
+`eden-control`에는 key reload endpoint가 없으므로 실행 중 세션은 거부되며, 주입한 매핑은
+다음 `eden_start_game`에서 읽힙니다. 이 도구는 ROM에서 rights ID 또는 키를 추출하거나
+다운로드하지 않습니다.
+
+### 타이틀별 세션 재사용
+
+일반적인 관리 세션은 application ID를 지정해 얻습니다.
+
+```text
+eden_create_session(application_id="0100071022110000")
+```
+
+첫 호출은 `title-0100071022110000` canonical 세션을 만들고, 이후 같은 base 또는 update
+application ID 호출은 새 디렉터리를 만들지 않고 같은 `session_id`와 `reused=true`를
+반환합니다. `eden_stop_session(remove_profile=false)`로 정지한 뒤나 MCP 서버가 재시작된
+뒤에도 유효한 매니페스트와 프로필이 남아 있으면 `reuse_source="persisted"`로 다시 연결합니다.
+관리 세션에서 다른 타이틀을 시작하려 하면 프로세스 실행 전에 거부됩니다.
+idle 상태도 현재 MCP PID로 claim하므로 다른 MCP 서버가 같은 canonical 프로필을 동시에
+복원하거나 정리하지 못합니다. 소유 MCP가 종료되면 다음 서버가 안전하게 claim합니다.
+
+새 canonical 세션은 설정된 `profile_template` 전체를 복제합니다. template이 없으면 Eden이
+실제로 사용하는 기본 프로필을 fallback으로 사용합니다. 복제에는 `config`, `keys`, `nand`
+및 등록 firmware가 포함되므로 기존에 설정한 `prod.keys`와 firmware를 세션마다 다시
+주입할 필요가 없습니다. 기본 프로필에 non-empty `keys/prod.keys` 또는
+`nand/system/Contents/registered` firmware가 없으면 불완전한 세션을 만들지 않고 즉시
+설정 오류를 반환합니다. 키 내용은 읽거나 응답하지 않습니다.
+
+동일 타이틀에 정말 별도 프로필이 필요한 clean-room 비교나 동시 실행만 예외로 둡니다.
+
+```text
+eden_create_session(
+  application_id="0100071022110000",
+  force_new=true,
+  reason="parallel clean-room comparison"
+)
+```
+
+`force_new=true`는 비어 있지 않은 사유가 필수이며 매니페스트에 `session_role="exception"`과
+함께 기록됩니다. application ID와 session ID를 모두 생략하는 무작위 세션 생성은 거부됩니다.
+이전 클라이언트가 명시적 `session_id`만 주는 호환 경로는 유지되지만, 첫 managed launch에서
+타이틀에 바인딩되며 이미 canonical 세션이 있으면 재사용 안내와 함께 거부됩니다.
+
+관리 세션은 실행 파일을 hardlink하거나 복사하고, 기본 `user/` 프로필을 복제한 뒤 NAND,
+SDMC, load, dump, TAS, screenshot 경로를 세션 내부로 다시 씁니다. save, update, screenshot,
+log가 세션별로 분리됩니다. 종료 시 기본값 `remove_profile=false`를 사용해야 다음 호출에서
+재사용됩니다. 즉시 폐기가 필요한 예외 세션만 `remove_profile=true`를 사용하십시오. 장기
+보존할 실패 증거는 `protect_profile=true`로 종료합니다.
+
+기본 보존 정책은 최신 종료 세션 3개를 남기고, 7일보다 오래됐거나 개수 제한을 넘은 종료
+세션을 정리 후보로 계산합니다. 생성 전과 종료 후에는 이 후보의 dry-run 미리보기만 반환하며
+어떤 프로필도 암묵적으로 삭제하지 않습니다. 기존 중복/legacy 폴더도 아래 storage dry-run으로
+별도 확인해야 합니다.
 
 ### 세션 저장 공간과 중복 방지
 
@@ -323,7 +387,7 @@ load, dump, TAS, screenshot 경로를 세션 내부로 다시 씁니다. save, u
 `eden_cleanup_sessions(dry_run=true)`로 정확한 후보를 확인할 수 있으며, 실제 적용은
 `dry_run=false`일 때만 수행됩니다.
 
-자동/수동 보존 정리는 유효한 `.eden-mcp-session.json` 소유권 매니페스트가 있고 상태가
+보존 후보 계산과 명시적 정리는 유효한 `.eden-mcp-session.json` 소유권 매니페스트가 있고 상태가
 `stopped`이거나, 비정상 종료로 `running`으로 남았지만 PID가 더 이상 존재하지 않는
 프로필만 삭제합니다. 실행 중인 세션, 보호 세션, 생성 도중 상태가 불명확한 세션, 매니페스트가
 없는 이전 버전 폴더는 건드리지 않습니다. 따라서
@@ -335,8 +399,9 @@ load, dump, TAS, screenshot 경로를 세션 내부로 다시 씁니다. save, u
 프로세스가 살아 있는 세션에는 attach/stop하지 않으며, 실제 정리는 먼저 storage dry-run으로
 확인해야 합니다.
 
-자동 정리를 끄려면 `auto_prune_sessions=false`로 설정합니다. 이 경우에도 명시적인
-`eden_cleanup_sessions`는 사용할 수 있습니다. `session_retention_days=0`은 종료된 프로필을
+생성/종료 응답의 보존 후보 미리보기를 끄려면 `auto_prune_sessions=false`로 설정합니다.
+이 설정이 true여도 실제 삭제는 발생하지 않으며, 실제 적용은 반드시
+`eden_cleanup_sessions(dry_run=false)`로 명시해야 합니다. `session_retention_days=0`은 종료된 프로필을
 나이 기준으로 즉시 후보화하므로, 실패 증거를 남겨야 하는 테스트에는
 `protect_profile=true`를 사용하십시오.
 

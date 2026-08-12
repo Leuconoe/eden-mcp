@@ -21,7 +21,9 @@ INSTRUCTIONS = dedent(
     coordinate space returned by eden_take_screenshot or eden_get_screen_size. Never reuse old
     coordinates after the window or screenshot size changes. A separate update file needs an
     Eden build containing the optional eden-control endpoint; upstream Eden currently has no
-    non-interactive update installation API.
+    non-interactive update installation API. For managed sessions, call eden_create_session with
+    application_id and reuse the returned canonical session. Do not request force_new unless a
+    separate profile is required for a stated reason.
     """
 ).strip()
 
@@ -57,6 +59,27 @@ def start_game(
     selected = _controller(session_id)
     if session_id not in {None, "default"} and eden_path is not None:
         raise ValueError("eden_path cannot override a managed session's isolated executable")
+    if session_id not in {None, "default"}:
+        preflight = selected.validate_launch(
+            base_path,
+            update_path=update_path,
+            application_id=application_id,
+            expect_patch=expect_patch,
+        )
+        if preflight["overall"] == "error":
+            errors = "; ".join(
+                f"{item['name']}: {item['detail']}"
+                for item in preflight["checks"]
+                if item["status"] == "error"
+            )
+            raise ValueError(f"Launch preflight failed: {errors}")
+        detected_application_id = preflight.get("application_id")
+        if not isinstance(detected_application_id, str):
+            raise ValueError(
+                "application_id is required for a managed session when it cannot be inferred "
+                "from the base/update filename"
+            )
+        session_manager.bind_title(session_id, detected_application_id)
     result = selected.start_game(
         base_path,
         update_path=update_path,
@@ -133,13 +156,24 @@ def stop(session_id: str | None = None) -> dict[str, object]:
 @mcp.tool(
     name="eden_create_session",
     description=(
-        "Create an idle Eden session with a cloned portable profile and independent executable. "
-        "Pass the returned session_id to all normal control tools."
+        "Get or create the one canonical managed session for application_id, seeded from the "
+        "configured default Eden profile including keys and firmware. Repeated calls reuse it. "
+        "A separate session requires force_new=true and a recorded reason."
     ),
     annotations=ToolAnnotations(title="Create Isolated Eden Session", destructiveHint=True),
 )
-def create_session(session_id: str | None = None) -> dict[str, object]:
-    return session_manager.create(session_id)
+def create_session(
+    session_id: str | None = None,
+    application_id: str | None = None,
+    force_new: bool = False,
+    reason: str | None = None,
+) -> dict[str, object]:
+    return session_manager.create(
+        session_id,
+        application_id=application_id,
+        force_new=force_new,
+        reason=reason,
+    )
 
 
 @mcp.tool(
@@ -223,8 +257,10 @@ def cleanup_sessions(
     name="eden_stage_patch",
     description=(
         "Atomically copy an unpacked RomFS/ExeFS/cheat patch into a stopped managed session's "
-        "isolated user/load directory. The default profile cannot be targeted; links and key, "
-        "firmware, NAND, or save-like roots are rejected."
+        "isolated user/load directory. Pass the parent containing romfs/exefs/cheats. A second "
+        "different active patch requires allow_multiple=true and a recorded reason. The default "
+        "profile cannot be targeted; links and key, firmware, NAND, or save-like roots are "
+        "rejected."
     ),
     annotations=ToolAnnotations(title="Stage Eden Session Patch", destructiveHint=True),
 )
@@ -233,12 +269,43 @@ def stage_patch(
     application_id: str,
     patch_path: str,
     label: str | None = None,
+    allow_multiple: bool = False,
+    reason: str | None = None,
 ) -> dict[str, object]:
     return session_manager.stage_patch(
         session_id,
         application_id,
         patch_path,
         label=label,
+        allow_multiple=allow_multiple,
+        reason=reason,
+    )
+
+
+@mcp.tool(
+    name="eden_inject_title_key",
+    description=(
+        "Atomically register one ROM title key by rights ID in a stopped managed session. "
+        "The title key is write-only secret input: it is never returned. The default profile "
+        "and ROM are not modified, and Eden consumes the mapping on the next session start."
+    ),
+    annotations=ToolAnnotations(
+        title="Inject Eden Session Title Key",
+        destructiveHint=True,
+        idempotentHint=True,
+    ),
+)
+def inject_title_key(
+    session_id: str,
+    rights_id: str,
+    title_key: str,
+    overwrite_existing: bool = False,
+) -> dict[str, object]:
+    return session_manager.inject_title_key(
+        session_id,
+        rights_id,
+        title_key,
+        overwrite_existing=overwrite_existing,
     )
 
 

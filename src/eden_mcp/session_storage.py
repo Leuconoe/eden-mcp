@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import uuid
 from datetime import UTC, datetime, timedelta
@@ -13,6 +14,8 @@ from .errors import ConfigurationError, EdenMcpError
 SESSION_MANIFEST_NAME = ".eden-mcp-session.json"
 SESSION_MANIFEST_VERSION = 1
 SESSION_OWNER = "eden-mcp"
+SESSION_ROLES = frozenset({"canonical", "exception", "explicit"})
+_UNSET = object()
 
 
 def utc_now() -> str:
@@ -29,9 +32,20 @@ def write_session_manifest(session_dir: Path, manifest: dict[str, Any]) -> None:
     temporary.replace(target)
 
 
-def new_session_manifest(session_id: str, session_dir: Path) -> dict[str, Any]:
+def new_session_manifest(
+    session_id: str,
+    session_dir: Path,
+    *,
+    application_id: str | None = None,
+    session_role: str | None = None,
+    creation_reason: str | None = None,
+    profile_seed_kind: str | None = None,
+    profile_seed_has_prod_keys: bool | None = None,
+    profile_seed_has_firmware: bool | None = None,
+    manager_pid: int | None = None,
+) -> dict[str, Any]:
     now = utc_now()
-    return {
+    manifest: dict[str, Any] = {
         "manifest_version": SESSION_MANIFEST_VERSION,
         "managed_by": SESSION_OWNER,
         "session_id": session_id,
@@ -42,6 +56,17 @@ def new_session_manifest(session_id: str, session_dir: Path) -> dict[str, Any]:
         "updated_at": now,
         "protected": False,
     }
+    optional = {
+        "application_id": application_id,
+        "session_role": session_role,
+        "creation_reason": creation_reason,
+        "profile_seed_kind": profile_seed_kind,
+        "profile_seed_has_prod_keys": profile_seed_has_prod_keys,
+        "profile_seed_has_firmware": profile_seed_has_firmware,
+        "manager_pid": manager_pid,
+    }
+    manifest.update({key: value for key, value in optional.items() if value is not None})
+    return manifest
 
 
 def read_session_manifest(session_dir: Path) -> dict[str, Any] | None:
@@ -51,6 +76,9 @@ def read_session_manifest(session_dir: Path) -> dict[str, Any] | None:
         parsed = json.loads((session_dir / SESSION_MANIFEST_NAME).read_text(encoding="utf-8"))
         if not isinstance(parsed, dict):
             return None
+        application_id = parsed.get("application_id")
+        session_role = parsed.get("session_role")
+        creation_reason = parsed.get("creation_reason")
         if (
             parsed.get("manifest_version") != SESSION_MANIFEST_VERSION
             or parsed.get("managed_by") != SESSION_OWNER
@@ -58,6 +86,45 @@ def read_session_manifest(session_dir: Path) -> dict[str, Any] | None:
             or parsed.get("state") not in {"idle", "running", "stopped"}
             or not isinstance(parsed.get("created_at"), str)
             or not isinstance(parsed.get("updated_at"), str)
+            or (
+                application_id is not None
+                and (
+                    not isinstance(application_id, str)
+                    or re.fullmatch(r"[0-9A-F]{16}", application_id) is None
+                )
+            )
+            or (session_role is not None and session_role not in SESSION_ROLES)
+            or (session_role in {"canonical", "exception"} and application_id is None)
+            or (
+                creation_reason is not None
+                and (
+                    not isinstance(creation_reason, str)
+                    or not creation_reason.strip()
+                    or len(creation_reason) > 200
+                )
+            )
+            or (session_role == "exception" and creation_reason is None)
+            or (
+                parsed.get("profile_seed_kind") is not None
+                and parsed.get("profile_seed_kind")
+                not in {"configured_template", "effective_default"}
+            )
+            or (
+                parsed.get("profile_seed_has_prod_keys") is not None
+                and not isinstance(parsed.get("profile_seed_has_prod_keys"), bool)
+            )
+            or (
+                parsed.get("profile_seed_has_firmware") is not None
+                and not isinstance(parsed.get("profile_seed_has_firmware"), bool)
+            )
+            or (
+                parsed.get("manager_pid") is not None
+                and (
+                    not isinstance(parsed.get("manager_pid"), int)
+                    or isinstance(parsed.get("manager_pid"), bool)
+                    or parsed.get("manager_pid") <= 0
+                )
+            )
         ):
             return None
         recorded = Path(str(parsed.get("session_dir", ""))).resolve(strict=False)
@@ -74,6 +141,7 @@ def update_session_manifest(
     state: str,
     protected: bool | None = None,
     pid: int | None = None,
+    manager_pid: int | None | object = _UNSET,
 ) -> dict[str, Any]:
     manifest = read_session_manifest(session_dir)
     if manifest is None:
@@ -86,6 +154,11 @@ def update_session_manifest(
         manifest.pop("pid", None)
     else:
         manifest["pid"] = pid
+    if manager_pid is not _UNSET:
+        if manager_pid is None:
+            manifest.pop("manager_pid", None)
+        else:
+            manifest["manager_pid"] = manager_pid
     write_session_manifest(session_dir, manifest)
     return manifest
 
@@ -116,7 +189,11 @@ def session_storage_report(
                     ).isoformat(),
                 }
             else:
-                is_active = session_dir.name in active or _pid_alive(manifest.get("pid"))
+                is_active = (
+                    session_dir.name in active
+                    or pid_alive(manifest.get("pid"))
+                    or pid_alive(manifest.get("manager_pid"))
+                )
                 protected = bool(manifest.get("protected", False))
                 if is_active:
                     classification = "active"
@@ -125,7 +202,7 @@ def session_storage_report(
                 elif manifest["state"] == "stopped" or (
                     manifest["state"] == "running"
                     and isinstance(manifest.get("pid"), int)
-                    and not _pid_alive(manifest.get("pid"))
+                    and not pid_alive(manifest.get("pid"))
                 ):
                     classification = "reclaimable"
                 else:
@@ -138,6 +215,9 @@ def session_storage_report(
                     "protected": protected,
                     "created_at": manifest["created_at"],
                     "updated_at": manifest["updated_at"],
+                    "application_id": manifest.get("application_id"),
+                    "session_role": manifest.get("session_role"),
+                    "creation_reason": manifest.get("creation_reason"),
                 }
             if include_sizes:
                 entry["bytes"] = directory_size(session_dir)
@@ -211,13 +291,14 @@ def remove_owned_session(session_dir: Path, root: Path) -> None:
         manifest
         and manifest.get("state") == "running"
         and isinstance(manifest.get("pid"), int)
-        and not _pid_alive(manifest.get("pid"))
+        and not pid_alive(manifest.get("pid"))
     )
     if (
         manifest is None
         or (manifest["state"] != "stopped" and not stale_running)
         or manifest.get("protected")
-        or _pid_alive(manifest.get("pid"))
+        or pid_alive(manifest.get("pid"))
+        or pid_alive(manifest.get("manager_pid"))
     ):
         raise EdenMcpError(f"Session is not an unprotected stopped Eden MCP profile: {resolved}")
     shutil.rmtree(resolved)
@@ -248,9 +329,33 @@ def _parse_time(value: str) -> datetime:
     return parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)
 
 
-def _pid_alive(value: object) -> bool:
+def pid_alive(value: object) -> bool:
     if not isinstance(value, int) or value <= 0:
         return False
+    if os.name == "nt":
+        # Unlike POSIX kill(pid, 0), Windows os.kill(pid, 0) terminates the
+        # target process with exit code 0. Query a synchronization handle so
+        # session inventory remains strictly read-only.
+        import ctypes
+        from ctypes import wintypes
+
+        synchronize = 0x00100000
+        wait_timeout = 0x00000102
+        error_access_denied = 5
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+        kernel32.WaitForSingleObject.restype = wintypes.DWORD
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+        handle = kernel32.OpenProcess(synchronize, False, value)
+        if not handle:
+            return ctypes.get_last_error() == error_access_denied
+        try:
+            return kernel32.WaitForSingleObject(handle, 0) == wait_timeout
+        finally:
+            kernel32.CloseHandle(handle)
     try:
         os.kill(value, 0)
     except PermissionError:

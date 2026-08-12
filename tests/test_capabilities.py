@@ -12,6 +12,13 @@ def test_idle_capabilities_keep_runtime_preconditions_explicit() -> None:
     assert result["operations"]["launch"]["base"] == "available"
     assert result["operations"]["input"]["buttons"] == "conditional"
     assert result["operations"]["input"]["analog"] == "unavailable"
+    assert result["operations"]["sessions"]["managedTitleKeyInjection"] == "available"
+    assert result["operations"]["sessions"]["titleScopedReuse"] == "available"
+    assert result["operations"]["sessions"]["defaultProfileSeeding"] == "available"
+    assert result["operations"]["sessions"]["explicitRetentionApply"] == "available"
+    assert result["operations"]["diagnostics"]["singleActivePatchDefault"] == "available"
+    assert result["tools"]["createSession"] == "eden_create_session"
+    assert result["tools"]["injectTitleKey"] == "eden_inject_title_key"
 
 
 def test_active_control_backend_advertises_full_protocol_two_features() -> None:

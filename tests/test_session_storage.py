@@ -90,6 +90,26 @@ def test_live_pid_is_never_reclaimable_even_with_stopped_state(tmp_path: Path) -
     assert directory.exists()
 
 
+def test_live_manager_claim_keeps_an_idle_profile_active(tmp_path: Path) -> None:
+    root = tmp_path / "sessions"
+    directory = _owned(root, "claimed", age_days=30)
+    manifest = new_session_manifest("claimed", directory, manager_pid=os.getpid())
+    manifest["state"] = "idle"
+    write_session_manifest(directory, manifest)
+
+    report = session_storage_report(root)
+    cleanup = cleanup_session_storage(
+        root,
+        keep_latest=0,
+        older_than_days=0,
+        dry_run=False,
+    )
+
+    assert report["entries"][0]["classification"] == "active"
+    assert cleanup["matched"] == 0
+    assert directory.exists()
+
+
 def test_dead_running_pid_is_reclaimable_after_an_mcp_crash(tmp_path: Path) -> None:
     root = tmp_path / "sessions"
     directory = _owned(root, "crashed", age_days=30)
