@@ -275,6 +275,36 @@ class EdenController:
                 "last_start_error": self._last_start_error,
             }
 
+    def terminal_control_failure(self, operation: str, exc: BaseException) -> dict[str, Any]:
+        """Turn a vanished control endpoint into bounded, attributable terminal evidence."""
+        with self._lock:
+            process = self._process
+            pid = process.pid if process is not None else self._last_pid
+            return_code = process.poll() if process is not None else self._last_return_code
+            terminal = process is None or return_code is not None
+            if process is not None:
+                self._last_pid = process.pid
+            if return_code is not None:
+                self._last_return_code = return_code
+            return {
+                "ok": False,
+                "operation": operation,
+                "failure": "control_endpoint_unavailable",
+                "error": f"{type(exc).__name__}: {exc}",
+                "terminal": terminal,
+                "running": process is not None and return_code is None,
+                "pid": pid,
+                "return_code": return_code,
+                "shutdown_attribution": "unresolved" if terminal else "not_observed",
+                "controlled_shutdown_observed": False,
+                "retry_recommended": not terminal,
+                "next_action": (
+                    "Preserve logs and existing frame evidence, then start a fresh explicit run"
+                    if terminal
+                    else "Re-query status once before retrying the operation"
+                ),
+            }
+
     def status(self) -> dict[str, Any]:
         with self._lock:
             running = self.is_running
@@ -880,7 +910,38 @@ class EdenController:
                 if index:
                     time.sleep(interval_ms / 1_000)
                 captured_at = datetime.now(UTC).isoformat()
-                data, _ = self.screenshot()
+                try:
+                    data, _ = self.screenshot()
+                except (
+                    OSError,
+                    TimeoutError,
+                    EdenControlProtocolError,
+                    EdenNotRunningError,
+                ) as exc:
+                    analysis = (
+                        analyze_frame_sequence(frames, threshold=threshold)
+                        if len(frames) >= 2
+                        else {
+                            "classification": "inconclusive",
+                            "confidence": "low",
+                            "reason": "fewer than two frames completed",
+                        }
+                    )
+                    return (
+                        {
+                            "captured_at": datetime.now(UTC).isoformat(),
+                            "count": len(frames),
+                            "requested_count": count,
+                            "complete": False,
+                            "interval_ms": interval_ms,
+                            "frames": metadata,
+                            "analysis": analysis,
+                            "terminal_failure": self.terminal_control_failure(
+                                "capture_sequence", exc
+                            ),
+                        },
+                        frames,
+                    )
                 frames.append(data)
                 metadata.append(
                     {
@@ -899,6 +960,8 @@ class EdenController:
                 {
                     "captured_at": datetime.now(UTC).isoformat(),
                     "count": count,
+                    "requested_count": count,
+                    "complete": True,
                     "interval_ms": interval_ms,
                     "frames": metadata,
                     "analysis": analysis,
@@ -1014,6 +1077,7 @@ class EdenController:
             before: dict[str, Any] | None = None
             after: dict[str, Any] | None = None
             status_error: str | None = None
+            terminal_failure: dict[str, Any] | None = None
             started = time.monotonic()
             if self.is_running and self._control is not None:
                 try:
@@ -1023,6 +1087,7 @@ class EdenController:
                     after = self._control.request("status")
                 except (OSError, TimeoutError, EdenControlProtocolError) as exc:
                     status_error = f"{type(exc).__name__}: {exc}"
+                    terminal_failure = self.terminal_control_failure("runtime_metrics", exc)
             elapsed = time.monotonic() - started
             frame_before = self._frame_counter(before)
             frame_after = self._frame_counter(after)
@@ -1064,6 +1129,7 @@ class EdenController:
                     for key, value in {"status": status_error, "logs": log_error}.items()
                     if value
                 },
+                "terminal_failure": terminal_failure,
             }
 
     def compatibility_advice(self, *, focus: str = "all") -> dict[str, Any]:

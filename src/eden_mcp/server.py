@@ -10,7 +10,7 @@ from mcp.types import ToolAnnotations
 
 from .controller import EdenController
 from .diagnostics import environment_report
-from .errors import EdenMcpError
+from .errors import EdenControlProtocolError, EdenMcpError, EdenNotRunningError
 from .sessions import EdenSessionManager
 
 INSTRUCTIONS = dedent(
@@ -470,8 +470,16 @@ def touch_screen(
 )
 def take_screenshot(save_to: str | None = None, session_id: str | None = None):
     selected = _controller(session_id)
-    data, saved_path = selected.screenshot(save_to=save_to)
-    width, height = selected.screen_size()
+    try:
+        data, saved_path = selected.screenshot(save_to=save_to)
+        width, height = selected.screen_size()
+    except (OSError, TimeoutError, EdenControlProtocolError, EdenNotRunningError) as exc:
+        return [
+            json.dumps(
+                selected.terminal_control_failure("screenshot", exc),
+                ensure_ascii=False,
+            )
+        ]
     metadata = {
         "mime_type": "image/png",
         "width": width,

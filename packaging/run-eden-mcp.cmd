@@ -6,7 +6,7 @@ if errorlevel 1 (
   exit /b 1
 )
 pushd "%~dp0"
-uv run --no-project --with "%~dp0eden_mcp-0.4.0-py3-none-any.whl" eden-mcp
+uv run --no-project --with "%~dp0eden_mcp-0.5.0-py3-none-any.whl" eden-mcp
 set "EDEN_MCP_EXIT=%ERRORLEVEL%"
 popd
 exit /b %EDEN_MCP_EXIT%

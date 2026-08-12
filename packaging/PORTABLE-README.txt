@@ -1,13 +1,13 @@
-Eden MCP portable bundle v0.4.0
+Eden MCP portable bundle v0.5.0
 ================================
 
 IMPORTANT: Full MCP functionality requires the control-enabled custom Eden build included in this
 archive. Do not replace eden.exe with an official/unpatched build unless the reduced Windows desktop
 fallback is intentional.
 
-Custom build: https://github.com/Leuconoe/eden/releases/tag/eden-mcp-v0.4.0
-Complete bundle: https://github.com/Leuconoe/eden-mcp/releases/tag/v0.4.0
-Corresponding source: https://github.com/Leuconoe/eden/tree/eden-mcp-v0.4.0
+Custom build: https://github.com/Leuconoe/eden/releases/tag/eden-mcp-v0.5.0
+Complete bundle: https://github.com/Leuconoe/eden-mcp/releases/tag/v0.5.0
+Corresponding source: https://github.com/Leuconoe/eden/tree/eden-mcp-v0.5.0
 
 1. Install uv: https://docs.astral.sh/uv/
 2. Start eden.exe once if needed so Eden can initialize its portable user folder.
@@ -26,8 +26,8 @@ inject only EDEN_CONFIG_FILE from the MCP client.
 
 Source and licenses
 -------------------
-MCP source: https://github.com/Leuconoe/eden-mcp/tree/v0.4.0
-Control-enabled Eden source: https://github.com/Leuconoe/eden/tree/eden-mcp-v0.4.0
+MCP source: https://github.com/Leuconoe/eden-mcp/tree/v0.5.0
+Control-enabled Eden source: https://github.com/Leuconoe/eden/tree/eden-mcp-v0.5.0
 
 eden-mcp is MIT licensed. Eden and the bundled eden.exe are GPL-3.0-or-later; see
 LICENSE-Eden-GPL-3.0.txt and the corresponding source link above.

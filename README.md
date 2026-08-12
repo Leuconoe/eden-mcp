@@ -4,9 +4,9 @@ Eden Nintendo Switch 에뮬레이터를 로컬에서 자동화하기 위한 Mode
 서버입니다. 게임 실행과 종료, 독립 세션, 키보드 및 Switch 버튼 입력, 터치, 네이티브
 스크린샷, 로그 조회, base+update 실행을 하나의 MCP 인터페이스로 제공합니다.
 
-- MCP 릴리즈: <https://github.com/Leuconoe/eden-mcp/releases/tag/v0.4.0>
-- control-enabled Eden 릴리즈: <https://github.com/Leuconoe/eden/releases/tag/eden-mcp-v0.4.0>
-- 대응 Eden 소스: <https://github.com/Leuconoe/eden/tree/eden-mcp-v0.4.0>
+- MCP 릴리즈: <https://github.com/Leuconoe/eden-mcp/releases/tag/v0.5.0>
+- control-enabled Eden 릴리즈: <https://github.com/Leuconoe/eden/releases/tag/eden-mcp-v0.5.0>
+- 대응 Eden 소스: <https://github.com/Leuconoe/eden/tree/eden-mcp-v0.5.0>
 - 기준 Eden 커밋: `a43664c0fd9bb56d2bb4ef3b4f1943a19b767066`
 
 ## 반드시 커스텀 Eden 빌드를 사용해야 하는 이유
@@ -14,7 +14,7 @@ Eden Nintendo Switch 에뮬레이터를 로컬에서 자동화하기 위한 Mode
 > [!IMPORTANT]
 > Eden MCP의 전체 기능을 사용하려면 `eden-control` protocol 2가 포함된 커스텀 Eden
 > 빌드가 필요합니다. 가장 간단한 방법은 올바른 `eden.exe`가 이미 포함된
-> [Windows x64 포터블 번들](https://github.com/Leuconoe/eden-mcp/releases/tag/v0.4.0)을
+> [Windows x64 포터블 번들](https://github.com/Leuconoe/eden-mcp/releases/tag/v0.5.0)을
 > 사용하는 것입니다.
 
 공식 또는 미패치 Eden은 Windows 데스크톱 자동화 폴백으로만 동작합니다. 이 폴백은 화면에
@@ -36,7 +36,7 @@ Eden Nintendo Switch 에뮬레이터를 로컬에서 자동화하기 위한 Mode
 | 인증된 정상 종료 | 불가 | 가능 |
 
 커스텀 빌드만 별도로 필요한 경우
-[Eden control build](https://github.com/Leuconoe/eden/releases/tag/eden-mcp-v0.4.0)를
+[Eden control build](https://github.com/Leuconoe/eden/releases/tag/eden-mcp-v0.5.0)를
 받을 수 있습니다. 해당 빌드의 전체 업스트림 히스토리는 `master`에 보존되어 있고,
 `eden-mcp-control` 브랜치는 기준 커밋보다 control endpoint 커밋 하나만 앞서 있습니다.
 
@@ -72,8 +72,8 @@ Eden Nintendo Switch 에뮬레이터를 로컬에서 자동화하기 위한 Mode
 
 ## 포터블 설치
 
-1. [Eden MCP v0.4.0](https://github.com/Leuconoe/eden-mcp/releases/tag/v0.4.0)에서
-   `eden-mcp-portable-win-x64-v0.4.0.zip`을 받습니다.
+1. [Eden MCP v0.5.0](https://github.com/Leuconoe/eden-mcp/releases/tag/v0.5.0)에서
+   `eden-mcp-portable-win-x64-v0.5.0.zip`을 받습니다.
 2. 쓰기 가능한 폴더에 압축을 풉니다.
 3. 필요하면 `eden.exe`를 직접 한 번 실행해 `user/` 구조를 초기화합니다.
 4. Eden의 일반 UI를 통해 사용자 소유 키와 펌웨어를 설치합니다.
@@ -83,10 +83,10 @@ Eden Nintendo Switch 에뮬레이터를 로컬에서 자동화하기 위한 Mode
 정상 포터블 레이아웃은 다음과 같습니다.
 
 ```text
-eden-mcp-release-v0.4.0/
+eden-mcp-release-v0.5.0/
 |-- eden-mcp.toml
 |-- eden.exe
-|-- eden_mcp-0.4.0-py3-none-any.whl
+|-- eden_mcp-0.5.0-py3-none-any.whl
 |-- run-eden-mcp.cmd
 |-- README.txt
 |-- LICENSE-MCP-MIT.txt
@@ -108,7 +108,7 @@ eden-mcp-release-v0.4.0/
 
 ```toml
 [mcp_servers.eden]
-command = "D:\\Apps\\eden-mcp-release-v0.4.0\\run-eden-mcp.cmd"
+command = "D:\\Apps\\eden-mcp-release-v0.5.0\\run-eden-mcp.cmd"
 ```
 
 소스 체크아웃에서 실행하려면 다음과 같이 등록할 수 있습니다.
@@ -449,6 +449,12 @@ interval_ms=1000)`는 각 PNG의 SHA-256과 64×64 grayscale perceptual hash, �
 MiB를 넘으면 metadata만 반환합니다. `include_images=false`로 처음부터 image block을 생략할
 수 있습니다.
 
+시퀀스 도중 control endpoint가 사라지면 이미 수집한 frame/hash와 부분 분석을 버리지 않고
+`complete=false` 및 `terminal_failure`로 반환합니다. 단일 screenshot이나 runtime metrics도
+원시 WinError 대신 PID, 종료 코드, 종료 귀속 상태, 재시도 권고를 구조화합니다. 종료 주체를
+증명할 수 없으면 `shutdown_attribution="unresolved"`로 남기며 임의로 정상 종료로 간주하지
+않습니다.
+
 ### 결정적 입력 스크립트
 
 최대 100 step, 선언된 wait/hold/timeout 합계 5분까지 허용합니다. 모든 step을 먼저 검증한 후
@@ -705,8 +711,8 @@ endpoint는 Qt frontend에만 추가되어 있으며 ordinary launch에서는 �
 
 ## 검증 상태
 
-현재 소스의 MCP 도구 등록 수는 27개이며, v0.4.0 안정 릴리즈 자산에는 이후 추가된 도구가
-모두 포함되지 않을 수 있습니다. Python 테스트/Ruff 및 실제 Eden 런타임 결과는 실행 환경과
+현재 소스의 MCP 도구 등록 수는 28개이며, v0.5.0 안정 릴리즈 자산에 모두 포함됩니다.
+Python 테스트/Ruff 및 실제 Eden 런타임 결과는 실행 환경과
 커스텀 control-enabled 바이너리의 조합에 따라 달라지므로, 릴리즈 전에 별도 검증 로그와
 커밋/바이너리 hash를 함께 기록해야 합니다. 이 문서는 검증하지 않은 테스트를 통과했다고
 주장하지 않습니다.

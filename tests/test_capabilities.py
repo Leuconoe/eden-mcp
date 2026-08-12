@@ -12,6 +12,7 @@ def test_idle_capabilities_keep_runtime_preconditions_explicit() -> None:
     assert result["operations"]["launch"]["base"] == "available"
     assert result["operations"]["input"]["buttons"] == "conditional"
     assert result["operations"]["input"]["analog"] == "unavailable"
+    assert result["operations"]["capture"]["terminalFailureEvidence"] == "available"
     assert result["operations"]["sessions"]["managedTitleKeyInjection"] == "available"
     assert result["operations"]["sessions"]["titleScopedReuse"] == "available"
     assert result["operations"]["sessions"]["defaultProfileSeeding"] == "available"

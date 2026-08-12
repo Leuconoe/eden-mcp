@@ -1,6 +1,8 @@
+import io
 from pathlib import Path
 
 import pytest
+from PIL import Image
 
 from eden_mcp.config import EdenConfig
 from eden_mcp.control import ControlClient
@@ -26,6 +28,15 @@ class _RunningProcess:
 
     def kill(self) -> None:
         self.returncode = -9
+
+
+class _ExitedProcess(_RunningProcess):
+    pid = 456
+    returncode = 9
+
+    @staticmethod
+    def poll() -> int:
+        return 9
 
 
 class _ReadyControl:
@@ -379,3 +390,62 @@ def test_controller_diagnostic_keeps_logs_when_status_fails(tmp_path: Path) -> N
     assert report["logs"]["available"] is True
     assert report["status"]["running"] is True
     assert "status unavailable" in report["errors"]["status"]
+
+
+def test_capture_sequence_preserves_frames_when_control_endpoint_disappears(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    controller = EdenController(EdenConfig())
+    controller._process = _RunningProcess()  # type: ignore[assignment]
+    buffer = io.BytesIO()
+    Image.new("RGB", (4, 4), "red").save(buffer, format="PNG")
+    frame = buffer.getvalue()
+    calls = 0
+
+    def screenshot(*, save_to=None):
+        nonlocal calls
+        calls += 1
+        if calls <= 2:
+            return frame, save_to
+        controller._process = _ExitedProcess()  # type: ignore[assignment]
+        raise ConnectionResetError("endpoint vanished")
+
+    monkeypatch.setattr(controller, "screenshot", screenshot)
+
+    metadata, frames = controller.capture_sequence(count=4, interval_ms=0)
+
+    assert len(frames) == 2
+    assert metadata["complete"] is False
+    assert metadata["count"] == 2
+    assert metadata["requested_count"] == 4
+    assert metadata["analysis"]["classification"] == "frozen"
+    assert metadata["terminal_failure"]["terminal"] is True
+    assert metadata["terminal_failure"]["return_code"] == 9
+    assert metadata["terminal_failure"]["shutdown_attribution"] == "unresolved"
+
+
+def test_runtime_metrics_attributes_terminal_control_loss(tmp_path: Path) -> None:
+    log = tmp_path / "eden_log.txt"
+    log.write_text("[Warning] ForceStop", encoding="utf-8")
+    controller = EdenController(EdenConfig(log_path=log))
+    controller._process = _ExitedProcess()  # type: ignore[assignment]
+
+    class _LostControl:
+        @staticmethod
+        def request(_method: str, **_kwargs):
+            raise ConnectionRefusedError("endpoint vanished")
+
+    controller._control = _LostControl()  # type: ignore[assignment]
+    controller._process = _RunningProcess()  # type: ignore[assignment]
+
+    def fail_and_exit(_method: str, **_kwargs):
+        controller._process = _ExitedProcess()  # type: ignore[assignment]
+        raise ConnectionRefusedError("endpoint vanished")
+
+    controller._control.request = fail_and_exit  # type: ignore[method-assign]
+    result = controller.runtime_metrics(sample_ms=0)
+
+    assert result["running"] is False
+    assert result["terminal_failure"]["terminal"] is True
+    assert result["terminal_failure"]["return_code"] == 9
+    assert result["terminal_failure"]["retry_recommended"] is False

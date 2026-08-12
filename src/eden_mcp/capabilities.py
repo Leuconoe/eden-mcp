@@ -43,6 +43,7 @@ def eden_capabilities(
                 "screenshot": visual_state,
                 "sequence": visual_state,
                 "visualLoopDetection": visual_state,
+                "terminalFailureEvidence": "available",
             },
             "diagnostics": {
                 "logs": "available",

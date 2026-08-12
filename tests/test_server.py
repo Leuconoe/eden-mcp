@@ -1,4 +1,5 @@
 import asyncio
+import json
 
 from eden_mcp import server
 
@@ -87,3 +88,36 @@ def test_managed_start_binds_preflight_title_before_launch(
         ("start", "0100071022110000"),
         ("record", "0100071022110000"),
     ]
+
+
+def test_screenshot_returns_structured_terminal_control_failure(monkeypatch) -> None:
+    class Controller:
+        @staticmethod
+        def screenshot(*, save_to=None):
+            raise ConnectionRefusedError("endpoint vanished")
+
+        @staticmethod
+        def terminal_control_failure(operation, exc):
+            return {
+                "ok": False,
+                "operation": operation,
+                "terminal": True,
+                "return_code": 9,
+                "shutdown_attribution": "unresolved",
+                "error": f"{type(exc).__name__}: {exc}",
+            }
+
+    class Manager:
+        @staticmethod
+        def controller_for(_session_id):
+            return Controller()
+
+    monkeypatch.setattr(server, "session_manager", Manager())
+
+    result = server.take_screenshot(session_id="qa-title")
+    terminal = json.loads(result[0])
+
+    assert terminal["operation"] == "screenshot"
+    assert terminal["terminal"] is True
+    assert terminal["return_code"] == 9
+    assert terminal["shutdown_attribution"] == "unresolved"
